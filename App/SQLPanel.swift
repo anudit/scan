@@ -119,15 +119,38 @@ struct HistoryEntry: Codable, Identifiable, Hashable {
         if runningSQL { document?.engine?.cancel() }
         working = false; runningSQL = false
     }
+    /// Returns other open tabs with unique SQL identifiers for cross-tab JOINs.
+    static func otherTabs(for document: DocumentModel) -> [(name: String, doc: DocumentModel)] {
+        var used: Set<String> = []
+        var result: [(name: String, doc: DocumentModel)] = []
+        for model in NativeWindows.shared.models {
+            guard let doc = model.document, doc.id != document.id, doc.engine != nil else { continue }
+            let name = TabNaming.sqlName(for: doc.url, used: used)
+            used.insert(name)
+            result.append((name: name, doc: doc))
+        }
+        return result
+    }
     private func runSQL(_ text: String, in document: DocumentModel, remember: Bool = true) {
         guard !document.busy, let engine = document.engine else { error = "Wait for the file to finish opening."; return }
         working = true; runningSQL = true; phase = "Running query…"; error = nil; explanation = ""
         let start = ContinuousClock.now
+        let others = Self.otherTabs(for: document)
+        let allowed = Set(["scan_data"] + others.map(\.name))
         task = Task {
             defer { if !Task.isCancelled { working = false; runningSQL = false; task = nil } }
             do {
-                let validated = try AskQuery.validate(text)
-                let output = try await engine.ask(validated)
+                let validated = try AskQuery.validate(text, allowedRelations: allowed)
+                var externals: [ExternalTable] = []
+                let lowered = validated.lowercased()
+                for entry in others {
+                    guard let otherEngine = entry.doc.engine else { continue }
+                    let referenced = lowered.contains(entry.name.lowercased())
+                    if let table = try await otherEngine.externalTable(named: entry.name, ensureRemote: referenced) {
+                        externals.append(table)
+                    }
+                }
+                let output = try await engine.ask(validated, externalTables: externals)
                 try Task.checkCancellation()
                 sql = validated; result = output; resultShown = true
                 let d = start.duration(to: .now); elapsedMS = Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15
@@ -143,14 +166,27 @@ struct HistoryEntry: Codable, Identifiable, Hashable {
         working = true; error = nil; result = nil; explanation = ""; phase = "Writing a query…"
         record(.ask, input)
         let schema = document.schema.map { "\(Planner.identifier($0.name)) \($0.type)" }.joined(separator: ", ")
+        let others = Self.otherTabs(for: document)
+        let allowed = Set(["scan_data"] + others.map(\.name))
+        let otherDescriptions = others.map { entry in
+            let cols = entry.doc.schema.map { "\(Planner.identifier($0.name)) \($0.type)" }.joined(separator: ", ")
+            return "Open table \(entry.name): \(cols)."
+        }.joined(separator: " ")
         let start = ContinuousClock.now
         task = Task {
             var written = ""
             defer { if !Task.isCancelled { working = false; runningSQL = false; task = nil } }
             do {
                 guard #available(macOS 26.0, *) else { throw EngineError("Ask requires macOS 26 or later.") }
+                var externals: [ExternalTable] = []
+                for entry in others {
+                    guard let otherEngine = entry.doc.engine else { continue }
+                    if let table = try await otherEngine.externalTable(named: entry.name, ensureRemote: false) {
+                        externals.append(table)
+                    }
+                }
                 let session = LanguageModelSession(instructions: """
-                    Translate the user's question into one complete DuckDB SELECT query against scan_data.
+                    Translate the user's question into one complete DuckDB SELECT query against scan_data (and any listed open tab tables if the user asks to join or compare them).
                     Use only the supplied columns, with their exact names in double quotes. Use single quotes for text values.
                     Infer ordinary singular/plural references, such as titles meaning the title column.
                     For text matching, contains is a function, not an infix operator.
@@ -163,16 +199,16 @@ struct HistoryEntry: Codable, Identifiable, Hashable {
                     Use LIMIT 200 for row listings. Never invent columns, use other tables, read files, or modify data.
                     Do not return a WHERE expression by itself, Markdown, comments, or more than one statement.
                     """)
-                var prompt = "Table: scan_data. Columns: \(schema). Question: \(input)"
+                var prompt = "Table: scan_data. Columns: \(schema). \(otherDescriptions) Question: \(input)"
                 for attempt in 0..<2 {
                     let generated = try await session.respond(to: prompt, generating: GeneratedQuery.self).content
                     try Task.checkCancellation()
                     written = generated.sql; explanation = generated.explanation
                     do {
                         phase = "Running query…"
-                        let validated = try AskQuery.validate(generated.sql)
+                        let validated = try AskQuery.validate(generated.sql, allowedRelations: allowed)
                         written = validated; runningSQL = true
-                        let output = try await engine.ask(validated)
+                        let output = try await engine.ask(validated, externalTables: externals)
                         runningSQL = false
                         try Task.checkCancellation()
                         // The query and its rows now live in the SQL view, ready to edit and run again.
@@ -219,9 +255,22 @@ struct SQLPanel: View {
     /// Whether there is anything to show below the editor. Rows go to the main view; only errors stay here.
     private var hasOutput: Bool { console.error != nil }
     var body: some View {
+        let otherTabs = SQLConsole.otherTabs(for: model)
         VStack(spacing: 0) {
             header
             Rectangle().fill(Color(nsColor: ScanTheme.line)).frame(height: 1)
+            if (console.mode == .sql || console.mode == .ask) && !otherTabs.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Text("Tables:").font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
+                        tablePill("scan_data")
+                        ForEach(otherTabs, id: \.name) { entry in
+                            tablePill(entry.name).help("Open tab: \(entry.doc.title)")
+                        }
+                    }.padding(.horizontal, 10).padding(.vertical, 5)
+                }
+                Rectangle().fill(Color(nsColor: ScanTheme.line)).frame(height: 1)
+            }
             // Without output, the editor takes the whole panel; with output, it keeps a few lines
             // and the output shrinks first when the panel is short.
             editor.frame(minHeight: 64, maxHeight: hasOutput ? 92 : .infinity)
@@ -232,6 +281,21 @@ struct SQLPanel: View {
         }
         .frame(maxHeight: .infinity, alignment: .top)
         .panelCard()
+    }
+    private func tablePill(_ name: String) -> some View {
+        Button {
+            switch console.mode {
+            case .sql: console.sql += (console.sql.isEmpty || console.sql.hasSuffix(" ") ? "" : " ") + name
+            case .ask: console.question += (console.question.isEmpty || console.question.hasSuffix(" ") ? "" : " ") + name
+            case .filter: break
+            }
+            focused = true
+        } label: {
+            Text(name).font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(name == "scan_data" ? Color.scanAccent : Color(nsColor: ScanTheme.primary))
+                .padding(.horizontal, 7).padding(.vertical, 2)
+                .background(Capsule().fill(name == "scan_data" ? Color.scanAccent.opacity(0.12) : Color.primary.opacity(0.06)))
+        }.buttonStyle(.plain)
     }
 
     private var header: some View {

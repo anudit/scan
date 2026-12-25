@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import CoreText
 import ScanQuery
 import ScanTheme
@@ -84,6 +85,7 @@ import ScanTheme
             document.widths = data.columns.map { known[$0.name] ?? ($0.kind == .number ? 140 : 260) }
             document.widthNames = data.columns.map(\.name)
         }
+        document.needsRequest = true
         needsLayout = true; document.resize(); header.needsDisplay = true; document.needsDisplay = true
         // A new filter, sort or column set starts at the first row.
         if rebuilt && scroll.contentView.bounds.minY > 0 {
@@ -91,6 +93,16 @@ import ScanTheme
         }
     }
     public func refresh() { document.needsDisplay = true }
+    /// Scrolls the grid to the bottom row (used by Live Tail mode).
+    public func scrollToBottom() {
+        document.resize()
+        let y = max(0, document.frame.height - scroll.contentView.bounds.height)
+        scroll.contentView.scroll(to: NSPoint(x: scroll.contentView.bounds.minX, y: y))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        document.scrolled()
+    }
+    /// Drops text laid out for rows that scrolled away, and asks malloc to return freed pages. Called once scrolling stops.
+    public func trimCaches() { document.trimLines(); malloc_zone_pressure_relief(nil, 0) }
     /// Forgets the widths set in this session; the next update starts from the saved widths.
     public func resetWidths() { document.widthNames = [] }
     private var lastScrollX: CGFloat = 0
@@ -110,11 +122,14 @@ import ScanTheme
     fileprivate var widthNames: [String] = []
     /// Laid-out text in two generations: when the newer one fills up it becomes the older one, so
     /// only lines unused for a whole generation are dropped, never everything at once.
-    private var lines: [LineKey: CTLine] = [:]
-    private var olderLines: [LineKey: CTLine] = [:]
-    private static let linesPerGeneration = 8000
+    private struct CachedLine { let line: CTLine; var width: CGFloat }
+    private var lines: [LineKey: CachedLine] = [:]
+    private var olderLines: [LineKey: CachedLine] = [:]
+    private static let linesPerGeneration = 2500
     private struct LineKey: Hashable { let mono: Bool; let color: ObjectIdentifier; let text: String }
+    fileprivate var needsRequest = true
     private func clearLines() { lines.removeAll(); olderLines.removeAll() }
+    fileprivate func trimLines() { olderLines.removeAll(); if lines.count > Self.linesPerGeneration / 2 { lines.removeAll() } }
     /// The first visible row when pages were last requested, to tell which way the grid scrolls.
     private var lastFirstRow = 0
     private var direction = 0
@@ -186,13 +201,14 @@ import ScanTheme
             setHover(visibleRect.contains(point) ? row(at: point.y).flatMap { $0 < data.rowCount ? $0 : nil } : nil)
         }
         requestVisible()
+        needsRequest = false
     }
-    fileprivate func reset() { clearLines(); lastFirstRow = 0; direction = 0; focusRow = 0; focusColumn = 0; anchorRow = 0; anchorColumn = 0; reportedPaint = false }
+    fileprivate func reset() { clearLines(); lastFirstRow = 0; direction = 0; focusRow = 0; focusColumn = 0; anchorRow = 0; anchorColumn = 0; reportedPaint = false; needsRequest = true }
     fileprivate func resize() {
         let viewport = enclosingScrollView?.contentSize ?? .zero
         let size = NSSize(width: max(viewport.width, gutter + widths.reduce(0,+)), height: max(viewport.height, min(8_000_000, CGFloat(data.rowCount) * data.rowHeight)))
         // Panels animate the grid's width, so every size change repaints the newly exposed area.
-        if size != frame.size { setFrameSize(size); needsDisplay = true }
+        if size != frame.size { setFrameSize(size); needsRequest = true; needsDisplay = true }
     }
     private var scaled: Bool { CGFloat(data.rowCount) * data.rowHeight > 8_000_000 }
     fileprivate var firstRow: Int {
@@ -226,54 +242,82 @@ import ScanTheme
         ScanTheme.grid.setFill(); dirtyRect.fill()
         guard data.rowCount > 0, !widths.isEmpty, let context = NSGraphicsContext.current?.cgContext else { return }
         let start = firstRow, end = min(data.rowCount, start + visibleRows + 2)
+        // Work that depends only on the columns is done once per paint, not once per cell.
+        let kinds = data.columns.map(\.kind)
+        var columnX: [CGFloat] = []; columnX.reserveCapacity(widths.count)
+        var edge = gutter; for width in widths { columnX.append(edge); edge += width }
+        // Resolve dynamic colors once; `setFill` on one would resolve it again for every cell.
+        let lineColor = ScanTheme.line.cgColor
+        let focusColor = ScanTheme.focusRow.cgColor
+        let hoverColor = ScanTheme.hoverRow.cgColor
+        let selectionColor = ScanTheme.accent.withAlphaComponent(0.15).cgColor
+        let heatColors = data.heat.isEmpty ? [] : ScanTheme.heatSteps.map(\.cgColor)
+        var firstCol = widths.count, lastCol = 0
+        for col in widths.indices {
+            let minX = columnX[col], maxX = minX + widths[col]
+            if maxX > dirtyRect.minX && minX < dirtyRect.maxX {
+                if col < firstCol { firstCol = col }
+                lastCol = col + 1
+            }
+        }
+        var verticalLines: [CGRect] = [], horizontalLines: [CGRect] = [], placeholders: [CGRect] = []
         var loaded: [Int: RowPage] = [:]
         for index in (start/256)...((max(start,end-1))/256) { loaded[index] = data.page(index) }
         if !reportedPaint, loaded[start/256] != nil {
             reportedPaint = true
             data.onFirstPaint()
         }
+        let selRowMin = min(anchorRow, focusRow), selRowMax = max(anchorRow, focusRow)
+        let selColMin = min(anchorColumn, focusColumn), selColMax = max(anchorColumn, focusColumn)
         for row in start..<end {
-            let rect = NSRect(x: dirtyRect.minX, y: y(row), width: dirtyRect.width, height: data.rowHeight)
+            let rowY = y(row)
+            let rect = NSRect(x: dirtyRect.minX, y: rowY, width: dirtyRect.width, height: data.rowHeight)
             guard rect.intersects(dirtyRect) else { continue }
-            if row == focusRow { ScanTheme.focusRow.setFill(); rect.fill() }
-            else if row == hoverRow { ScanTheme.hoverRow.setFill(); rect.fill() }
-            drawText(String(row + 1), mono: true, rect: NSRect(x: 2, y: y(row), width: gutter - 10, height: data.rowHeight), color: ScanTheme.muted, right: true, context: context)
-            for col in widths.indices {
-                let cell = cellRect(row: row, column: col)
-                guard cell.intersects(dirtyRect) else { continue }
-                if (min(anchorRow, focusRow)...max(anchorRow, focusRow)).contains(row) && (min(anchorColumn,focusColumn)...max(anchorColumn,focusColumn)).contains(col) { ScanTheme.accent.withAlphaComponent(0.15).setFill(); cell.fill() }
-                if let page = loaded[row/256], page.isLoaded(col), page.columns[col].indices.contains(row - page.offset) {
-                    let value = page.columns[col][row - page.offset]
-                    if let range = data.heat[col], let number = value.flatMap(Double.init), number.isFinite {
-                        let span = range.upperBound - range.lowerBound
-                        context.saveGState(); context.setAlpha(heatFade[col] ?? 1)
-                        ScanTheme.heat(span > 0 ? (number - range.lowerBound) / span : 0.5).setFill(); cell.fill()
-                        context.restoreGState()
+            if row == focusRow { context.setFillColor(focusColor); context.fill(rect) }
+            else if row == hoverRow { context.setFillColor(hoverColor); context.fill(rect) }
+            drawText(String(row + 1), mono: true, rect: NSRect(x: 2, y: rowY, width: gutter - 10, height: data.rowHeight), color: ScanTheme.muted, right: true, context: context, cache: false)
+            if firstCol < lastCol {
+                let rowInSelection = row >= selRowMin && row <= selRowMax
+                for col in firstCol..<lastCol {
+                    let cell = NSRect(x: columnX[col], y: rowY, width: widths[col], height: data.rowHeight)
+                    if rowInSelection && col >= selColMin && col <= selColMax { context.setFillColor(selectionColor); context.fill(cell) }
+                    if let page = loaded[row/256], page.isLoaded(col), page.columns[col].indices.contains(row - page.offset) {
+                        let value = page.columns[col][row - page.offset]
+                        if let range = data.heat[col], let number = value.flatMap(Double.init), number.isFinite {
+                            let span = range.upperBound - range.lowerBound
+                            context.saveGState(); context.setAlpha(heatFade[col] ?? 1)
+                            let position = span > 0 ? (number - range.lowerBound) / span : 0.5
+                            context.setFillColor(heatColors[ScanTheme.heatStep(position)]); context.fill(cell)
+                            context.restoreGState()
+                        }
+                        let kind = kinds[col]
+                        var textRect = cell.insetBy(dx: 8, dy: 0)
+                        var valueText = value ?? "NULL"
+                        if valueText.isEmpty { valueText = "EMPTY" }
+                        let semantic = data.semantics[col]
+                        if let semantic, let value, !value.isEmpty, data.pivot(row) == nil {
+                            valueText = semantic.display(value)
+                            drawText(valueText, mono: semantic.monospaced, rect: textRect, color: ScanTheme.color(for: semantic), right: false, context: context)
+                            verticalLines.append(CGRect(x: cell.maxX - 0.5, y: cell.minY, width: 0.5, height: cell.height))
+                            continue
+                        }
+                        if col == 0, let node = data.pivot(row) {
+                            textRect.origin.x += CGFloat(node.depth) * 16
+                            textRect.size.width -= CGFloat(node.depth) * 16
+                            valueText = (node.expanded ? "▾ " : "▸ ") + node.label
+                        }
+                        drawText(valueText, mono: kind != .text, rect: textRect, color: ScanTheme.color(for: kind, value: value), right: kind == .number && value != nil && !(col == 0 && data.pivot(row) != nil), context: context)
+                    } else {
+                        placeholders.append(CGRect(x: cell.minX + 9, y: cell.midY - 2, width: cell.width * 0.4, height: 4))
                     }
-                    let kind = data.columns[col].kind
-                    var textRect = cell.insetBy(dx: 8, dy: 0)
-                    var valueText = value ?? "NULL"
-                    if valueText.isEmpty { valueText = "EMPTY" }
-                    let semantic = data.semantics[col]
-                    if let semantic, let value, !value.isEmpty, data.pivot(row) == nil {
-                        valueText = semantic.display(value)
-                        drawText(valueText, mono: semantic.monospaced, rect: textRect, color: ScanTheme.color(for: semantic), right: false, context: context)
-                        ScanTheme.line.setFill(); NSRect(x: cell.maxX - 0.5, y: cell.minY, width: 0.5, height: cell.height).fill()
-                        continue
-                    }
-                    if col == 0, let node = data.pivot(row) {
-                        textRect.origin.x += CGFloat(node.depth) * 16
-                        textRect.size.width -= CGFloat(node.depth) * 16
-                        valueText = (node.expanded ? "▾ " : "▸ ") + node.label
-                    }
-                    drawText(valueText, mono: kind != .text, rect: textRect, color: ScanTheme.color(for: kind, value: value), right: kind == .number && value != nil && !(col == 0 && data.pivot(row) != nil), context: context)
-                } else {
-                    ScanTheme.line.setFill(); NSRect(x: cell.minX + 9, y: cell.midY - 2, width: cell.width * 0.4, height: 4).fill()
+                    verticalLines.append(CGRect(x: cell.maxX - 0.5, y: cell.minY, width: 0.5, height: cell.height))
                 }
-                ScanTheme.line.setFill(); NSRect(x: cell.maxX - 0.5, y: cell.minY, width: 0.5, height: cell.height).fill()
             }
-            ScanTheme.line.setFill(); NSRect(x: dirtyRect.minX, y: rect.maxY - 0.5, width: dirtyRect.width, height: 0.5).fill()
+            horizontalLines.append(CGRect(x: dirtyRect.minX, y: rect.maxY - 0.5, width: dirtyRect.width, height: 0.5))
         }
+        context.setFillColor(lineColor)
+        if !placeholders.isEmpty { context.fill(placeholders) }
+        context.fill(verticalLines); context.fill(horizontalLines)
         if focusRow >= start && focusRow < end && widths.indices.contains(focusColumn) {
             // A rounded ring with a soft glow, like a focused control.
             let ring = NSBezierPath(roundedRect: cellRect(row: focusRow, column: focusColumn).insetBy(dx: 1.5, dy: 1.5), xRadius: 4, yRadius: 4)
@@ -283,24 +327,45 @@ import ScanTheme
             ScanTheme.accent.setStroke(); ring.stroke()
             context.restoreGState()
         }
-        requestVisible()
+        if needsRequest { needsRequest = false; requestVisible() }
     }
-    private func drawText(_ text: String, mono: Bool, rect: NSRect, color: NSColor, right: Bool, context: CGContext) {
-        let key = LineKey(mono: mono, color: ObjectIdentifier(color), text: text)
+    private func drawText(_ text: String, mono: Bool, rect: NSRect, color: NSColor, right: Bool, context: CGContext, cache: Bool = true) {
         let line: CTLine
-        if let cached = lines[key] { line = cached }
-        else if let older = olderLines[key] { line = older; lines[key] = older }
-        else {
-            // Resolve the dynamic color now; the cache is cleared when the appearance changes.
+        var width: CGFloat
+        if cache {
+            let key = LineKey(mono: mono, color: ObjectIdentifier(color), text: text)
+            if var cached = lines[key] {
+                if right && cached.width < 0 {
+                    cached.width = CGFloat(CTLineGetTypographicBounds(cached.line, nil, nil, nil))
+                    lines[key] = cached
+                }
+                line = cached.line; width = cached.width
+            } else if var older = olderLines[key] {
+                if right && older.width < 0 {
+                    older.width = CGFloat(CTLineGetTypographicBounds(older.line, nil, nil, nil))
+                }
+                lines[key] = older
+                line = older.line; width = older.width
+            } else {
+                // Resolve the dynamic color now; the cache is cleared when the appearance changes.
+                let display = text.utf8.contains(0x0A) ? text.replacingOccurrences(of: "\n", with: " ↵ ") : text
+                let attributes: [NSAttributedString.Key: Any] = [.font: mono ? ScanTheme.monoFont : ScanTheme.textFont, NSAttributedString.Key(kCTForegroundColorAttributeName as String): color.cgColor]
+                let created = CTLineCreateWithAttributedString(NSAttributedString(string: display, attributes: attributes))
+                width = right ? CGFloat(CTLineGetTypographicBounds(created, nil, nil, nil)) : -1
+                if lines.count > Self.linesPerGeneration {
+                    olderLines = lines; lines = Dictionary(minimumCapacity: Self.linesPerGeneration)
+                }
+                lines[key] = CachedLine(line: created, width: width)
+                line = created
+            }
+        } else {
+            let display = text.utf8.contains(0x0A) ? text.replacingOccurrences(of: "\n", with: " ↵ ") : text
             let attributes: [NSAttributedString.Key: Any] = [.font: mono ? ScanTheme.monoFont : ScanTheme.textFont, NSAttributedString.Key(kCTForegroundColorAttributeName as String): color.cgColor]
-            line = CTLineCreateWithAttributedString(NSAttributedString(string: text.replacingOccurrences(of: "\n", with: " ↵ "), attributes: attributes))
-            lines[key] = line
-        }
-        if lines.count > Self.linesPerGeneration {
-            olderLines = lines; lines = Dictionary(minimumCapacity: Self.linesPerGeneration)
+            let created = CTLineCreateWithAttributedString(NSAttributedString(string: display, attributes: attributes))
+            width = right ? CGFloat(CTLineGetTypographicBounds(created, nil, nil, nil)) : -1
+            line = created
         }
         context.saveGState(); context.clip(to: rect)
-        let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
         context.textMatrix = .identity
         context.translateBy(x: right ? max(rect.minX, rect.maxX - width) : rect.minX, y: rect.midY + 4.5)
         context.scaleBy(x: 1, y: -1); context.textPosition = .zero; CTLineDraw(line, context); context.restoreGState()
@@ -373,7 +438,7 @@ import ScanTheme
         let rect = cellRect(row: focusRow,column: focusColumn)
         if rect.minX < visibleRect.minX || rect.maxX > visibleRect.maxX { scrollToVisible(rect) }
         if extend { needsDisplay = true } else { setNeedsDisplay(old); setNeedsDisplay(rect); needsDisplay = true }
-        data.select(focusRow,focusColumn); requestVisible()
+        data.select(focusRow,focusColumn); requestVisible(); needsRequest = false
         setAccessibilityValue("Row \(focusRow + 1), column \(data.columns.indices.contains(focusColumn) ? data.columns[focusColumn].name : "")")
     }
     public override func keyDown(with event: NSEvent) {

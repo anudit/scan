@@ -40,7 +40,7 @@ import ScanQuery
         XCTAssertEqual(info.columns.map(\.name),["id","name","o"])
         var state = ViewState(); state.columns = info.columns
         let count = try await engine.apply(state,generation:1); XCTAssertEqual(count,3001)
-        let first = try await engine.page(offset:0,generation:1); XCTAssertEqual(first.columns[0].prefix(3),["0","1","2"])
+        let first = try await engine.page(offset:0,generation:1); XCTAssertEqual(Array(first.columns[0].prefix(3)),["0","1","2"])
         let deep = try await engine.page(offset:2990,limit:256,generation:1)
         XCTAssertEqual(deep.count,11); XCTAssertEqual(deep.columns[0].first,"2990"); XCTAssertEqual(deep.columns[0].last,"3000")
         // A filter and a sort number rows by line, so the right lines come back.
@@ -114,7 +114,7 @@ import ScanQuery
         let engine = try Engine.preview(); let info = try await engine.open(url,previewLimit:10)
         XCTAssertEqual(info.columns.map(\.name),["id","body"]); XCTAssertFalse(info.needsImport)
         let rows = try await engine.preview(limit:10)
-        XCTAssertEqual(rows.columns[0],(0..<10).map { String($0) })
+        XCTAssertEqual(Array(rows.columns[0]),(0..<10).map { String($0) })
         XCTAssertEqual(rows.columns[1][9],"line one\nline \"two\" of 9")
         // gzip samples are inflated incrementally and give the same rows.
         let gz = url.deletingLastPathComponent().appendingPathComponent("big.csv.gz")
@@ -243,6 +243,101 @@ import ScanQuery
         let output = try await engine.ask("```sql\nSELECT title FROM scan_data WHERE contains(lower(CAST(\"title\" AS VARCHAR)), lower('play')) ORDER BY id LIMIT 200;\n```")
         XCTAssertEqual(output.page.columns[0],["Play time","gameplay"])
         XCTAssertEqual(try Data(contentsOf:url),before)
+    }
+
+    func testCrossTabJoinQuery() async throws {
+        let ordersURL = try fixture("id,user_id,amount\n1,10,50\n2,20,75\n")
+        let usersURL = try fixture("user_id,name\n10,Alice\n20,Bob\n")
+        let e1 = try Engine(); _ = try await e1.open(ordersURL)
+        let e2 = try Engine(); _ = try await e2.open(usersURL)
+        let extRaw = try await e2.externalTable(named: "users")
+        let ext = try XCTUnwrap(extRaw)
+        let res = try await e1.ask("SELECT s.id, u.name, s.amount FROM scan_data s JOIN users u ON s.user_id = u.user_id ORDER BY s.id", externalTables: [ext])
+        XCTAssertEqual(res.page.count, 2)
+        XCTAssertEqual(res.page.columns[1], ["Alice", "Bob"])
+        XCTAssertEqual(res.page.columns[2], ["50", "75"])
+    }
+
+    func testComputedColumnsOnCSVAndIndexedJSONL() async throws {
+        let csv = try fixture("price,qty\n10,2\n5,4\n")
+        let engine = try Engine()
+        _ = try await engine.open(csv)
+        let cols = try await engine.setComputed([ComputedColumn(name: "total", expression: "price * qty")])
+        XCTAssertTrue(cols.contains { $0.name == "total" })
+        var state = ViewState(); state.columns = cols; state.sorts = [SortKey("total", ascending: true)]
+        let appliedCount = try await engine.apply(state, generation: 1)
+        XCTAssertEqual(appliedCount, 2)
+        let page = try await engine.page(offset: 0, generation: 1)
+        XCTAssertEqual(page.columns[2], ["20", "20"])
+        let cleared = try await engine.setComputed([])
+        XCTAssertFalse(cleared.contains { $0.name == "total" })
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let jsonl = dir.appendingPathComponent("events.jsonl")
+        try "{\"a\":2,\"b\":3}\n{\"a\":4,\"b\":5}\n".write(to: jsonl, atomically: true, encoding: .utf8)
+        let je = try Engine()
+        await je.setIndexedJSONLinesMinBytes(1)
+        let jinfo = try await je.open(jsonl)
+        let jcols = try await je.setComputed([ComputedColumn(name: "sum_ab", expression: "a + b")])
+        var jstate = ViewState(); jstate.columns = jcols
+        _ = try await je.apply(jstate, generation: 1)
+        let jpage = try await je.page(offset: 0, generation: 1)
+        XCTAssertEqual(jpage.columns[jinfo.columns.count], ["5", "9"])
+    }
+
+    func testTailRefreshOnCSVAndIndexedJSONL() async throws {
+        let csv = try fixture("id,name\n1,a\n2,b\n")
+        let engine = try Engine()
+        let csvInfo = try await engine.open(csv)
+        if csvInfo.needsImport { try await engine.materialize() }
+        let csvSupportsTail = await engine.supportsTail
+        XCTAssertTrue(csvSupportsTail)
+        let u0 = try await engine.tailRefresh()
+        XCTAssertEqual(u0, .unchanged)
+        let handle = try FileHandle(forWritingTo: csv)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("3,c\n4,partial".utf8))
+        try handle.close()
+        let u1 = try await engine.tailRefresh()
+        XCTAssertEqual(u1, .appended(totalRows: 3))
+        let h2 = try FileHandle(forWritingTo: csv)
+        try h2.seekToEnd()
+        try h2.write(contentsOf: Data("\n".utf8))
+        try h2.close()
+        let u2 = try await engine.tailRefresh()
+        XCTAssertEqual(u2, .appended(totalRows: 4))
+        try "id,name\n1,a\n".write(to: csv, atomically: false, encoding: .utf8)
+        let u3 = try await engine.tailRefresh()
+        XCTAssertEqual(u3, .truncated)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let jsonl = dir.appendingPathComponent("log.jsonl")
+        try "{\"id\":1}\n{\"id\":2}\n".write(to: jsonl, atomically: true, encoding: .utf8)
+        let je = try Engine()
+        await je.setIndexedJSONLinesMinBytes(1)
+        _ = try await je.open(jsonl)
+        let jsonlSupportsTail = await je.supportsTail
+        XCTAssertTrue(jsonlSupportsTail)
+        let jh = try FileHandle(forWritingTo: jsonl)
+        try jh.seekToEnd()
+        try jh.write(contentsOf: Data("{\"id\":3}\n".utf8))
+        try jh.close()
+        let ju = try await je.tailRefresh()
+        XCTAssertEqual(ju, .appended(totalRows: 3))
+    }
+
+    func testRawDataSniffer() {
+        XCTAssertEqual(RawDataSniffer.fileExtension(for: Data("PAR1test".utf8)), "parquet")
+        XCTAssertEqual(RawDataSniffer.fileExtension(for: Data("{\"a\":1}\n{\"a\":2}\n".utf8)), "jsonl")
+        XCTAssertEqual(RawDataSniffer.fileExtension(for: Data("{\"a\":1}".utf8)), "json")
+        XCTAssertEqual(RawDataSniffer.fileExtension(for: Data("[{\"a\":1}]".utf8)), "json")
+        XCTAssertEqual(RawDataSniffer.fileExtension(for: Data("a\tb\n1\t2\n".utf8)), "tsv")
+        XCTAssertEqual(RawDataSniffer.fileExtension(for: Data("a|b\n1|2\n".utf8)), "psv")
+        XCTAssertEqual(RawDataSniffer.fileExtension(for: Data("a,b\n1,2\n".utf8)), "csv")
     }
 
 }

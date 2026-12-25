@@ -155,6 +155,8 @@ struct WorkspaceView: View {
                 Text("Columns").font(.system(size:11,weight:.semibold)).foregroundStyle(Color(nsColor:ScanTheme.muted))
                 countBadge(count)
                 Spacer()
+                Button { NotificationCenter.default.post(name:.init("ScanAddComputed"),object:model.active?.id) } label: { Image(systemName:"plus").font(.system(size:11,weight:.medium)) }
+                    .buttonStyle(IconButtonStyle()).help("Add computed column (⇧⌘K)").accessibilityLabel("Add computed column")
                 Button { withAnimation(Motion.hover) { searching = true } } label: { Image(systemName:"magnifyingglass").font(.system(size:11,weight:.medium)) }
                     .buttonStyle(IconButtonStyle()).help("Search columns").accessibilityLabel("Search columns")
             }
@@ -168,8 +170,8 @@ struct WorkspaceView: View {
         return Group {
             Button { if let index = doc.state.columns.firstIndex(of:col) { doc.grid?.focus(row:doc.selectedRow,column:index) } } label: {
                 HStack(spacing:8) {
-                    Text(semantic?.glyph ?? col.kind.glyph).font(.system(size:10.5,design:.monospaced))
-                        .foregroundStyle(semantic == nil ? Color(nsColor:ScanTheme.muted) : Color.scanAccent).frame(width:18)
+                    Text(doc.isComputed(col.name) ? "fx" : (semantic?.glyph ?? col.kind.glyph)).font(.system(size:10.5,design:.monospaced))
+                        .foregroundStyle(doc.isComputed(col.name) || semantic != nil ? Color.scanAccent : Color(nsColor:ScanTheme.muted)).frame(width:18)
                     Text(col.name).lineLimit(1).foregroundStyle(visible ? Color(nsColor:ScanTheme.primary) : Color.secondary)
                     Spacer(minLength:0)
                     if doc.heatColumns.contains(col.name) { HeatSwatch().transition(.scale.combined(with:.opacity)) }
@@ -194,6 +196,11 @@ struct WorkspaceView: View {
                     Toggle("Color as Heatmap",isOn:Binding(get:{ doc.heatColumns.contains(col.name) },set:{ _ in withAnimation(Motion.hover) { doc.toggleHeatmap(col.name) } }))
                 }
                 Button(visible ? "Hide Column" : "Show Column") { if visible { doc.hide(col) } else { doc.show(col) } }
+                if doc.isComputed(col.name) {
+                    Divider()
+                    Button("Edit Expression…") { NotificationCenter.default.post(name:.init("ScanEditComputed"),object:doc.id,userInfo:["name":col.name]) }
+                    Button("Remove Computed Column",role:.destructive) { doc.removeComputed(col.name) }
+                }
             }
             if doc.facetColumn == col.name {
                 FacetList(model:doc,column:col.name).transition(.opacity.combined(with:.move(edge:.top)))
@@ -221,6 +228,7 @@ struct WorkspaceView: View {
             HStack(spacing:10) {
                 Button("Open File…") { model.choose() }.keyboardShortcut("o").buttonStyle(.borderedProminent)
                 Button("Open URL…") { model.chooseRemote() }
+                Button("Paste from Clipboard") { model.openFromClipboard() }.keyboardShortcut("v",modifiers:.command)
             }.padding(.top,6)
             let recent = NSDocumentController.shared.recentDocumentURLs.prefix(5)
             if !recent.isEmpty { VStack(alignment:.leading,spacing:8) { Text("RECENT").font(.caption).foregroundStyle(.secondary); ForEach(Array(recent),id:\.self) { url in Button(url.lastPathComponent) { model.open([url]) }.buttonStyle(AccentLinkStyle()) } }.padding(.top,24) }
@@ -236,6 +244,8 @@ struct DocumentView: View {
     @State private var builder = false
     @State private var goToRow = false
     @State private var rowNumber = ""
+    @State private var computedSheet = false
+    @State private var editingComputed: ComputedColumn?
     @AppStorage("inspectorWidth") private var inspectorWidth = 300.0
     @AppStorage("sqlHeight") private var sqlHeight = 300.0
     @State private var chipHover = false
@@ -276,6 +286,14 @@ struct DocumentView: View {
         .onReceive(NotificationCenter.default.publisher(for:.init("ScanFocusFilter"))) { note in if note.object as? UUID == model.id { openSQL(.filter) } }
         .onReceive(NotificationCenter.default.publisher(for:.init("ScanToggleSQL"))) { note in if note.object as? UUID == model.id { if model.sqlOpen { closeSQL() } else { openSQL(model.console.mode) } } }
         .onReceive(NotificationCenter.default.publisher(for:.init("ScanGoToRow"))) { note in if note.object as? UUID == model.id { goToRow = true } }
+        .onReceive(NotificationCenter.default.publisher(for:.init("ScanAddComputed"))) { note in if note.object as? UUID == model.id { editingComputed = nil; computedSheet = true } }
+        .onReceive(NotificationCenter.default.publisher(for:.init("ScanEditComputed"))) { note in
+            if note.object as? UUID == model.id, let name = note.userInfo?["name"] as? String {
+                editingComputed = model.computedColumns.first { $0.name == name }
+                computedSheet = true
+            }
+        }
+        .sheet(isPresented:$computedSheet) { ComputedColumnSheet(model:model,editing:editingComputed) { computedSheet = false } }
         .sheet(isPresented:$goToRow) { VStack(alignment:.leading,spacing:16) { Text("Go to row").font(.headline); TextField("Row number",text:$rowNumber).onSubmit { jump() }; HStack { Button("Cancel") { goToRow = false }; Spacer(); Button("Go") { jump() }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent) } }.padding(24).frame(width:300).tint(Color.scanAccent) }
     }
     /// The filter chip, then the view's tools. Icons share the rail's 28-point grid and spacing, and the
@@ -285,6 +303,9 @@ struct DocumentView: View {
             filterChip.padding(.trailing,8)
             Spacer(minLength:0)
             tool("arrow.clockwise","Reload from disk (⌘R)") { model.open() }
+            if model.canTail {
+                tool("dot.radiowaves.left.and.right",model.tailing ? "Stop live tail (⇧⌘T)" : "Live tail new rows (⇧⌘T)",active:model.tailing) { model.toggleTail() }
+            }
             if model.hasSavedView {
                 tool("arrow.uturn.backward","Reset view: forget this file's saved filter, sorts, columns, widths and heatmaps") { model.resetView() }
                     .transition(.opacity.combined(with:.scale(scale:0.7)))
@@ -359,6 +380,12 @@ struct DocumentView: View {
                 }
             }
             Spacer()
+            if model.tailing {
+                HStack(spacing:5) {
+                    Circle().fill(Color.green).frame(width:6,height:6)
+                    Text("Live").font(.system(size:11,weight:.medium)).foregroundStyle(.green)
+                }
+            }
             if model.queryResult == nil, !model.state.sorts.isEmpty { Text(model.state.sorts.map { $0.column + ($0.ascending ? " ↑" : " ↓") }.joined(separator:", ")).lineLimit(1) }
             if !model.busy && !model.status.isEmpty { Text(model.status).foregroundStyle(.secondary).lineLimit(1) }
         }.font(.system(size:11)).foregroundStyle(.secondary).padding(.horizontal,14).frame(height:30)
@@ -503,3 +530,60 @@ struct FileIcon: View {
 
 struct AccentRevisionKey: EnvironmentKey { static let defaultValue = "" }
 extension EnvironmentValues { var accentRevision: String { get { self[AccentRevisionKey.self] } set { self[AccentRevisionKey.self] = newValue } } }
+
+private struct ComputedColumnSheet: View {
+    @Bindable var model: DocumentModel
+    let editing: ComputedColumn?
+    let dismiss: () -> Void
+    @State private var name = ""
+    @State private var expression = ""
+    @State private var error: String?
+    @State private var saving = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(editing == nil ? "Add Computed Column" : "Edit Computed Column").font(.headline)
+            Text("Add a non-destructive DuckDB expression column to this view. It is saved with the file's view and does not modify the file.").font(.callout).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Column name").font(.caption).foregroundStyle(.secondary)
+                TextField("e.g. domain or margin", text: $name).textFieldStyle(.roundedBorder)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("DuckDB expression").font(.caption).foregroundStyle(.secondary)
+                TextField("e.g. json_extract_string(meta, '$.model')", text: $expression).textFieldStyle(.roundedBorder).font(.system(size: 12, design: .monospaced))
+            }
+            if let error {
+                Text(error).font(.caption).foregroundStyle(Color(nsColor: ScanTheme.danger)).lineLimit(3)
+            }
+            HStack {
+                Button("Cancel", action: dismiss)
+                Spacer()
+                Button(editing == nil ? "Add Column" : "Save") { save() }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(saving || name.trimmingCharacters(in: .whitespaces).isEmpty || expression.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(24).frame(width: 440).tint(Color.scanAccent)
+        .onAppear {
+            name = editing?.name ?? ""
+            expression = editing?.expression ?? ""
+        }
+    }
+    private func save() {
+        saving = true; error = nil
+        Task {
+            do {
+                if let editing {
+                    try await model.editComputed(oldName: editing.name, name: name, expression: expression)
+                } else {
+                    try await model.addComputed(name: name, expression: expression)
+                }
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+                saving = false
+            }
+        }
+    }
+}

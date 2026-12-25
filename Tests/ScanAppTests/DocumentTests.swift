@@ -34,4 +34,17 @@ import ScanQuery
         XCTAssertEqual(JSONTreeView.pathComponent("b c"),#"."b c""#); XCTAssertEqual(JSONTreeView.pathComponent("id"),".id")
         XCTAssertNil(JSONValue(parsing:"42")); XCTAssertNil(JSONValue(parsing:"{'city': Paris}")); XCTAssertNil(JSONValue(parsing:"[1,]"))
     }
+    func testSavedViewComputedColumnsRoundTripAndBackwardCompat() throws {
+        var state = ViewState()
+        state.columns = [Column("a", "BIGINT")]
+        state.computed = [ComputedColumn(name: "double_a", expression: "a * 2")]
+        let saved = SavedView(state: state, schema: state.columns, widths: [:], heat: [])
+        let data = try JSONEncoder().encode(saved)
+        let decoded = try JSONDecoder().decode(SavedView.self, from: data)
+        XCTAssertEqual(decoded.computed, state.computed)
+        let legacyJSON = Data(#"{"filter":"a > 0","sorts":[],"columns":[],"hidden":[],"widths":{},"heat":[]}"#.utf8)
+        let legacy = try JSONDecoder().decode(SavedView.self, from: legacyJSON)
+        XCTAssertEqual(legacy.filter, "a > 0")
+        XCTAssertTrue(legacy.computed.isEmpty)
+    }
 }

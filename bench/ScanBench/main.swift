@@ -42,7 +42,7 @@ import ScanQuery
         }
         var usage = rusage(); getrusage(RUSAGE_SELF,&usage)
         let medians = results.mapValues { values in values.sorted()[values.count/2] }
-        let report: [String:Any] = ["dataset":url.path,"runs":results,"median_ms":medians,"peak_rss_mb":Double(usage.ru_maxrss)/1048576,"os":ProcessInfo.processInfo.operatingSystemVersionString,"duckdb":"1.5.6","date":ISO8601DateFormatter().string(from:Date()),"note":"Engine-only, warm filesystem cache across runs. UI first paint is separate."]
+        let report: [String:Any] = ["dataset":url.path,"runs":results,"median_ms":medians,"peak_rss_mb":Double(usage.ru_maxrss)/1048576,"os":ProcessInfo.processInfo.operatingSystemVersionString,"duckdb":"2.0.1","date":ISO8601DateFormatter().string(from:Date()),"note":"Engine-only, warm filesystem cache across runs. UI first paint is separate."]
         let data = try JSONSerialization.data(withJSONObject:report,options:[.prettyPrinted,.sortedKeys])
         if CommandLine.arguments.count > 2 { try data.write(to:URL(fileURLWithPath:CommandLine.arguments[2])) }
         else { print(String(decoding:data,as:UTF8.self)) }

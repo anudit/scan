@@ -1,0 +1,217 @@
+diff --color -ru pristine/duckdb-2.0.1/extension/parquet/column_reader.cpp duckdb-2.0.1/extension/parquet/column_reader.cpp
+--- a/extension/parquet/column_reader.cpp	2026-11-19 16:55:43
++++ b/extension/parquet/column_reader.cpp	2026-11-24 19:16:13
+@@ -391,6 +391,8 @@
+ 	}
+ 	offset_index = nullptr;
+ 	page_index_rows = nullptr;
++	own_offset_index.reset();
++	own_offset_index_loaded = false;
+ 	// ugh. sometimes there is an extra offset for the dict. sometimes it's wrong.
+ 	chunk_read_offset = NumericCast<idx_t>(chunk->meta_data.data_page_offset);
+ 	if (chunk->meta_data.__isset.dictionary_page_offset && chunk->meta_data.dictionary_page_offset >= 4) {
+@@ -1217,6 +1219,156 @@
+ 		to_skip -= skip_now;
+ 	}
+ 	FinishRead(num_values);
++}
++
++//===--------------------------------------------------------------------===//
++// Page-level seeking
++//===--------------------------------------------------------------------===//
++void ColumnReader::ReadPageHeader(PageHeader &page_hdr) {
++	auto &trans = reinterpret_cast<ThriftFileTransport &>(*protocol->getTransport());
++	if (trans.HasPrefetch()) {
++		Read(page_hdr);
++		return;
++	}
++	static constexpr idx_t ASSUMED_HEADER_SIZE = 256;
++	trans.Prefetch(trans.GetLocation(), MinValue(trans.GetSize() - trans.GetLocation(), ASSUMED_HEADER_SIZE));
++	Read(page_hdr);
++	trans.ClearPrefetch();
++}
++
++void ColumnReader::LoadOffsetIndex() {
++	if (own_offset_index_loaded) {
++		return;
++	}
++	own_offset_index_loaded = true;
++	if (!chunk->__isset.offset_index_offset || !chunk->__isset.offset_index_length ||
++	    chunk->offset_index_length <= 0) {
++		return;
++	}
++	auto &trans = reinterpret_cast<ThriftFileTransport &>(*protocol->getTransport());
++	if (trans.HasPrefetch()) {
++		return;
++	}
++	const auto location = trans.GetLocation();
++	const auto index_offset = NumericCast<idx_t>(chunk->offset_index_offset);
++	const auto index_length = NumericCast<idx_t>(chunk->offset_index_length);
++	if (index_offset + index_length > trans.GetSize()) {
++		return;
++	}
++	auto index = make_uniq<duckdb_parquet::OffsetIndex>();
++	try {
++		trans.SetLocation(index_offset);
++		trans.Prefetch(index_offset, index_length);
++		reader.Read(*index, *protocol);
++		own_offset_index = std::move(index);
++	} catch (std::exception &) {
++		// A malformed index only disables the fast path; header walking still works.
++	}
++	trans.ClearPrefetch();
++	trans.SetLocation(location);
++}
++
++bool ColumnReader::OwnOffsetIndexRows(idx_t page_offset, idx_t &rows) const {
++	if (!own_offset_index) {
++		return false;
++	}
++	auto &locations = own_offset_index->page_locations;
++	auto entry = std::lower_bound(
++	    locations.begin(), locations.end(), page_offset,
++	    [](const duckdb_parquet::PageLocation &location, idx_t offset) { return idx_t(location.offset) < offset; });
++	if (entry == locations.end() || idx_t(entry->offset) != page_offset || entry + 1 == locations.end() ||
++	    (entry + 1)->first_row_index < entry->first_row_index) {
++		return false;
++	}
++	rows = NumericCast<idx_t>((entry + 1)->first_row_index - entry->first_row_index);
++	return true;
++}
++
++idx_t ColumnReader::CountRowStarts(PageHeader &page_hdr) {
++	// V1 levels live inside the compressed payload. Decompress, then decode repetition levels only.
++	// Use a fresh block: a string dictionary may still reference the previous one.
++	block.reset();
++	PreparePage(page_hdr);
++	ByteBuffer buffer(block->ptr, NumericCast<idx_t>(page_hdr.uncompressed_page_size));
++	const auto levels_length = buffer.read<uint32_t>();
++	buffer.available(levels_length);
++	RleBpDecoder decoder(buffer.ptr, levels_length, RleBpDecoder::ComputeBitWidthFromMaxValue(MaxRepeat()));
++	data_t levels[STANDARD_VECTOR_SIZE];
++	idx_t remaining = NumericCast<idx_t>(page_hdr.data_page_header.num_values);
++	idx_t starts = 0;
++	while (remaining > 0) {
++		const auto batch = MinValue<idx_t>(remaining, STANDARD_VECTOR_SIZE);
++		decoder.GetBatch<uint8_t>(levels, NumericCast<uint32_t>(batch));
++		for (idx_t i = 0; i < batch; i++) {
++			starts += levels[i] == 0;
++		}
++		remaining -= batch;
++	}
++	return starts;
++}
++
++idx_t ColumnReader::SkipWholePages(idx_t rows) {
++	// Only leaf readers at a page boundary qualify. Nested repetition and encryption use the decoding path.
++	if (!chunk || rows == 0 || page_rows_available != 0 || pending_skips != 0 || MaxRepeat() > 1 ||
++	    reader.parquet_options.encryption_config || chunk->__isset.crypto_metadata) {
++		return 0;
++	}
++	auto &trans = reinterpret_cast<ThriftFileTransport &>(*protocol->getTransport());
++	const bool repeated = MaxRepeat() > 0;
++	if (repeated) {
++		LoadOffsetIndex();
++	}
++	const idx_t chunk_end = FileOffset() + NumericCast<idx_t>(chunk->meta_data.total_compressed_size);
++	idx_t skipped_rows = 0;
++	idx_t skipped_values = 0;
++	trans.SetLocation(chunk_read_offset);
++	while (skipped_rows < rows && trans.GetLocation() < chunk_end) {
++		const auto page_start = trans.GetLocation();
++		PageHeader page_hdr;
++		ReadPageHeader(page_hdr);
++		if (page_hdr.compressed_page_size < 0 || page_hdr.uncompressed_page_size < 0) {
++			trans.SetLocation(page_start);
++			break;
++		}
++		const auto page_end = trans.GetLocation() + NumericCast<idx_t>(page_hdr.compressed_page_size);
++		if (page_hdr.type == PageType::DICTIONARY_PAGE) {
++			// Later pages need the dictionary, so load it through the regular path.
++			trans.SetLocation(page_start);
++			PrepareRead(nullptr, nullptr, 0);
++			continue;
++		}
++		if (page_hdr.type != PageType::DATA_PAGE && page_hdr.type != PageType::DATA_PAGE_V2) {
++			trans.SetLocation(page_end);
++			continue;
++		}
++		const bool v1 = page_hdr.type == PageType::DATA_PAGE;
++		const auto values = v1 ? page_hdr.data_page_header.num_values : page_hdr.data_page_header_v2.num_values;
++		if (values < 0 || (!v1 && page_hdr.data_page_header_v2.num_rows < 0)) {
++			trans.SetLocation(page_start);
++			break;
++		}
++		idx_t page_rows = NumericCast<idx_t>(values);
++		if (repeated && !v1) {
++			// V2 pages always start at a row boundary and record their row count.
++			page_rows = NumericCast<idx_t>(page_hdr.data_page_header_v2.num_rows);
++		} else if (repeated && !OwnOffsetIndexRows(page_start, page_rows)) {
++			page_rows = CountRowStarts(page_hdr);
++		}
++		if (skipped_rows + page_rows > rows) {
++			trans.SetLocation(page_start);
++			break;
++		}
++		trans.SetLocation(page_end);
++		skipped_rows += page_rows;
++		skipped_values += NumericCast<idx_t>(values);
++	}
++	if (skipped_values > group_rows_available) {
++		throw InvalidInputException("Failed to read file \"%s\": page values exceed the column chunk value count",
++		                            Reader().GetFileName());
++	}
++	chunk_read_offset = trans.GetLocation();
++	group_rows_available -= skipped_values;
++	return skipped_rows;
+ }
+ 
+ //===--------------------------------------------------------------------===//
+diff --color -ru pristine/duckdb-2.0.1/extension/parquet/include/column_reader.hpp duckdb-2.0.1/extension/parquet/include/column_reader.hpp
+--- a/extension/parquet/include/column_reader.hpp	2026-11-19 16:55:43
++++ b/extension/parquet/include/column_reader.hpp	2026-11-24 19:15:56
+@@ -122,6 +122,8 @@
+ 	static void ApplyFilter(Vector &v, const TableFilter &filter, TableFilterState &filter_state, idx_t scan_count,
+ 	                        SelectionVector &sel, idx_t &approved_tuple_count);
+ 	virtual void Skip(idx_t num_values);
++	//! Skips whole data pages of a list child that hold at most `rows` top-level rows; returns the rows skipped
++	idx_t SkipWholePages(idx_t rows);
+ 
+ 	const ParquetReader &Reader();
+ 	const LogicalType &Type() const {
+@@ -415,6 +417,12 @@
+ 	bool PageIndexNeedsRows(idx_t begin, idx_t end) const;
+ 	//! Skips pages using the OffsetIndex instead of reading their headers; returns false when no page can be skipped
+ 	bool TrySkipPagesWithOffsetIndex(idx_t skipped_so_far, idx_t &to_skip);
++	void ReadPageHeader(PageHeader &page_hdr);
++	void LoadOffsetIndex();
++	bool OwnOffsetIndexRows(idx_t page_offset, idx_t &rows) const;
++	idx_t CountRowStarts(PageHeader &page_hdr);
++	unique_ptr<duckdb_parquet::OffsetIndex> own_offset_index;
++	bool own_offset_index_loaded = false;
+ 	//! Throws when the row count the OffsetIndex gives for the page at this location disagrees with its header
+ 	void VerifyPageAgainstOffsetIndex(idx_t header_location, const PageHeader &page_hdr);
+ 
+diff --color -ru pristine/duckdb-2.0.1/extension/parquet/reader/list_column_reader.cpp duckdb-2.0.1/extension/parquet/reader/list_column_reader.cpp
+--- a/extension/parquet/reader/list_column_reader.cpp	2026-11-19 16:55:43
++++ b/extension/parquet/reader/list_column_reader.cpp	2026-11-24 19:15:56
+@@ -217,9 +217,17 @@
+ 	if (pending_skips == 0) {
+ 		return;
+ 	}
+-	ColumnReaderInput empty_input(pending_skips, nullptr, nullptr);
+-	ReadInternal<TemplatedListSkipper>(empty_input, nullptr);
++	auto to_skip = pending_skips;
+ 	pending_skips = 0;
++	// seek past whole child pages; the skipper absorbs a list continuing across the boundary
++	if (overflow_child_count == 0 && MaxRepeat() == 1 && child_column_reader->MaxRepeat() == 1) {
++		to_skip -= child_column_reader->SkipWholePages(to_skip);
++	}
++	if (to_skip == 0) {
++		return;
++	}
++	ColumnReaderInput empty_input(to_skip, nullptr, nullptr);
++	ReadInternal<TemplatedListSkipper>(empty_input, nullptr);
+ }
+ 
+ } // namespace duckdb

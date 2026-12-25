@@ -1,0 +1,586 @@
+{
+ "name": "after2_parquet",
+ "file": "/Users/anudit/Documents/GitHub/projectssdb/Hackathon_People/hackathon_people_github.parquet",
+ "cmd": "./dist/Scan.app/Contents/MacOS/Scan",
+ "summary": {
+  "first_rows_s": 0.698,
+  "ready_s": 4.5,
+  "peak_mem_mb": 298.0,
+  "idle_mem_mb": 157.3,
+  "peak_cpu_pct": 36.7,
+  "load_cpu_s": 0.37,
+  "idle_cpu_pct": 0.84,
+  "load_energy": 36.7,
+  "idle_power": 0.84,
+  "procs": 1
+ },
+ "runs": [
+  {
+   "first_rows_s": 1.497,
+   "ready_s": 4.4,
+   "peak_mem_mb": 298.0,
+   "idle_mem_mb": 151.1,
+   "peak_cpu_pct": 136.7,
+   "load_cpu_s": 1.37,
+   "idle_cpu_pct": 0.04,
+   "load_energy": 137.1,
+   "idle_power": 0.04,
+   "procs": 1,
+   "samples": [
+    {
+     "t": 1.08,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 2.17,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 3.3,
+     "cpu": 136.7,
+     "mem": 298.0,
+     "power": 136.7,
+     "procs": 1
+    },
+    {
+     "t": 4.43,
+     "cpu": 0.4,
+     "mem": 268.0,
+     "power": 0.4,
+     "procs": 1
+    },
+    {
+     "t": 5.56,
+     "cpu": 0.1,
+     "mem": 263.0,
+     "power": 0.1,
+     "procs": 1
+    },
+    {
+     "t": 6.69,
+     "cpu": 0.0,
+     "mem": 262.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 7.82,
+     "cpu": 0.1,
+     "mem": 261.0,
+     "power": 0.1,
+     "procs": 1
+    },
+    {
+     "t": 8.93,
+     "cpu": 0.0,
+     "mem": 261.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 10.1,
+     "cpu": 0.0,
+     "mem": 261.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 11.22,
+     "cpu": 0.0,
+     "mem": 261.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 12.35,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 13.49,
+     "cpu": 0.2,
+     "mem": 261.0,
+     "power": 0.2,
+     "procs": 1
+    },
+    {
+     "t": 14.63,
+     "cpu": 0.0,
+     "mem": 261.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 15.76,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 16.88,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 18.02,
+     "cpu": 0.5,
+     "mem": 261.0,
+     "power": 0.5,
+     "procs": 1
+    },
+    {
+     "t": 19.15,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 20.28,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 21.44,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 22.56,
+     "cpu": 0.0,
+     "mem": 261.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 23.71,
+     "cpu": 0.0,
+     "mem": 261.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 24.84,
+     "cpu": 0.0,
+     "mem": 261.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 25.99,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 27.11,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 28.24,
+     "cpu": 0.0,
+     "mem": 261.0,
+     "power": 0.0,
+     "procs": 1
+    }
+   ]
+  },
+  {
+   "first_rows_s": 0.642,
+   "ready_s": 4.5,
+   "peak_mem_mb": 298.0,
+   "idle_mem_mb": 157.3,
+   "peak_cpu_pct": 27.3,
+   "load_cpu_s": 0.27,
+   "idle_cpu_pct": 0.84,
+   "load_energy": 27.3,
+   "idle_power": 0.84,
+   "procs": 1,
+   "samples": [
+    {
+     "t": 1.08,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 2.21,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 3.33,
+     "cpu": 27.3,
+     "mem": 298.0,
+     "power": 27.3,
+     "procs": 1
+    },
+    {
+     "t": 4.46,
+     "cpu": 0.0,
+     "mem": 242.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 5.58,
+     "cpu": 0.0,
+     "mem": 241.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 6.7,
+     "cpu": 0.0,
+     "mem": 241.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 7.84,
+     "cpu": 0.0,
+     "mem": 241.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 8.97,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 10.13,
+     "cpu": 0.0,
+     "mem": 241.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 11.26,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 12.39,
+     "cpu": 0.2,
+     "mem": 241.0,
+     "power": 0.2,
+     "procs": 1
+    },
+    {
+     "t": 13.51,
+     "cpu": 0.0,
+     "mem": 241.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 14.64,
+     "cpu": 0.0,
+     "mem": 241.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 15.74,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 16.86,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 17.99,
+     "cpu": 0.5,
+     "mem": 241.0,
+     "power": 0.5,
+     "procs": 1
+    },
+    {
+     "t": 19.12,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 20.25,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 21.42,
+     "cpu": 0.0,
+     "mem": 241.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 22.55,
+     "cpu": 0.0,
+     "mem": 241.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 23.66,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 24.77,
+     "cpu": 10.0,
+     "mem": 289.0,
+     "power": 10.0,
+     "procs": 1
+    },
+    {
+     "t": 25.87,
+     "cpu": 3.8,
+     "mem": 289.0,
+     "power": 3.8,
+     "procs": 1
+    },
+    {
+     "t": 26.97,
+     "cpu": 1.5,
+     "mem": 241.0,
+     "power": 1.5,
+     "procs": 1
+    },
+    {
+     "t": 28.07,
+     "cpu": 0.0,
+     "mem": 241.0,
+     "power": 0.0,
+     "procs": 1
+    }
+   ]
+  },
+  {
+   "first_rows_s": 0.698,
+   "ready_s": 4.5,
+   "peak_mem_mb": 296.0,
+   "idle_mem_mb": 172.3,
+   "peak_cpu_pct": 36.7,
+   "load_cpu_s": 0.37,
+   "idle_cpu_pct": 1.22,
+   "load_energy": 36.7,
+   "idle_power": 1.23,
+   "procs": 1,
+   "samples": [
+    {
+     "t": 1.08,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 2.21,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 3.32,
+     "cpu": 36.7,
+     "mem": 283.0,
+     "power": 36.7,
+     "procs": 1
+    },
+    {
+     "t": 4.46,
+     "cpu": 0.0,
+     "mem": 249.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 5.58,
+     "cpu": 0.0,
+     "mem": 248.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 6.71,
+     "cpu": 0.0,
+     "mem": 248.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 7.82,
+     "cpu": 0.0,
+     "mem": 248.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 8.96,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 10.1,
+     "cpu": 0.0,
+     "mem": 248.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 11.2,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 12.3,
+     "cpu": 5.1,
+     "mem": 296.0,
+     "power": 5.1,
+     "procs": 1
+    },
+    {
+     "t": 13.43,
+     "cpu": 5.4,
+     "mem": 250.0,
+     "power": 5.4,
+     "procs": 1
+    },
+    {
+     "t": 14.55,
+     "cpu": 2.9,
+     "mem": 248.0,
+     "power": 3.0,
+     "procs": 1
+    },
+    {
+     "t": 15.68,
+     "cpu": 7.4,
+     "mem": 248.0,
+     "power": 7.5,
+     "procs": 1
+    },
+    {
+     "t": 16.81,
+     "cpu": 2.3,
+     "mem": 248.0,
+     "power": 2.3,
+     "procs": 1
+    },
+    {
+     "t": 17.94,
+     "cpu": 0.0,
+     "mem": 248.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 19.08,
+     "cpu": 0.0,
+     "mem": 248.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 20.21,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 21.38,
+     "cpu": 0.0,
+     "mem": 248.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 22.51,
+     "cpu": 0.1,
+     "mem": 248.0,
+     "power": 0.1,
+     "procs": 1
+    },
+    {
+     "t": 23.68,
+     "cpu": 0.0,
+     "mem": 248.0,
+     "power": 0.0,
+     "procs": 1
+    },
+    {
+     "t": 24.83,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 25.96,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 27.12,
+     "cpu": 0,
+     "mem": 0,
+     "power": 0,
+     "procs": 0
+    },
+    {
+     "t": 28.26,
+     "cpu": 0.0,
+     "mem": 248.0,
+     "power": 0.0,
+     "procs": 1
+    }
+   ]
+  }
+ ]
+}

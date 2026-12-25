@@ -49,9 +49,31 @@ public struct AskResult: Sendable {
     public var columns: [Column]
     public var page: RowPage
 }
+/// Another open tab exposed as a read-only view for cross-tab SQL JOINs.
+public struct ExternalTable: Sendable, Hashable {
+    public var name: String
+    public var columns: [Column]
+    public var query: String
+    public var attachPath: String?
+    public var attachAlias: String?
+    public init(name: String, columns: [Column], query: String, attachPath: String? = nil, attachAlias: String? = nil) {
+        self.name = name; self.columns = columns; self.query = query
+        self.attachPath = attachPath; self.attachAlias = attachAlias
+    }
+}
+/// Outcome of checking a tailed file for appended rows.
+public enum TailUpdate: Sendable, Equatable {
+    case unchanged
+    case appended(totalRows: Int)
+    case truncated
+}
 public actor Engine {
     private nonisolated let connection: Connection
     private var source = "source"
+    private var baseSource = "source"
+    private var baseRowID = "rowid"
+    private var baseSchema: [Column] = []
+    private var activeComputed: [ComputedColumn] = []
     private var sourceURL: URL?
     private var format = ""
     /// An attached DuckDB database. Its rowid is not dense, so pages go through an ordered row list.
@@ -67,6 +89,12 @@ public actor Engine {
     private var lineIndex: LineIndex?
     /// The `columns` argument and object-size limit that read a page of that file with the inferred types.
     private var indexedReader: (columns: String, maxObjectSize: Int)?
+    /// Set for local uncompressed CSV/TSV/small JSONL files that can be incrementally tailed after import.
+    private var tailInfo: (url: URL, format: FileFormat, delimiter: String?, columnsSQL: String, offset: Int)?
+    /// Metadata so another Engine can expose this tab as a read-only view for cross-tab SQL.
+    private var externalQuerySQL: String?
+    private var externalAttachPath: String?
+    private var externalAttachTable: String?
     private var activeState = ViewState()
     private var generation = 0
     private var remote: RemoteParquet?
@@ -75,6 +103,7 @@ public actor Engine {
     private var remoteDownload: URL?
     private let remoteCache: URL?
     private let log = OSSignposter(subsystem: "dev.scan.app", category: "Queries")
+    public var supportsTail: Bool { lineIndex != nil || tailInfo != nil }
     public init(memoryMB: Int = 512, threads: Int = 4, remoteCache: URL? = nil) throws {
         connection = try Connection(memoryMB: memoryMB, threads: threads)
         self.remoteCache = remoteCache
@@ -87,10 +116,13 @@ public actor Engine {
     public var memoryLimitMB: Int { connection.memoryMB }
     public func open(_ url: URL, table: String? = nil, previewLimit: Int? = nil) async throws -> SourceInfo {
         sourceURL = url; ordered = false; isDatabase = false; isParquet = false
-        lineIndex = nil; indexedReader = nil
+        lineIndex = nil; indexedReader = nil; tailInfo = nil
+        activeComputed = []; baseSource = "source"; baseRowID = "rowid"; baseSchema = []
+        externalQuerySQL = nil; externalAttachPath = nil; externalAttachTable = nil
         remote = nil; remoteRevision = -1
         if table == nil { remoteDownload = nil }
         try connection.execute("DROP VIEW IF EXISTS scan_data")
+        try connection.execute("DROP VIEW IF EXISTS computed_source")
         try connection.execute("DROP VIEW IF EXISTS source")
         if RemoteFile.isRemote(url) {
             return try await openRemote(url, table: table, previewLimit: previewLimit)
@@ -111,7 +143,10 @@ public actor Engine {
             tables = result.columns.first?.compactMap { $0 } ?? []
             guard let chosen = table ?? tables.first else { throw EngineError("This database contains no tables.") }
             let parts = chosen.split(separator: ".", maxSplits: 1).map(String.init)
-            source = "input." + parts.map(Planner.identifier).joined(separator: ".")
+            let tableRef = parts.map(Planner.identifier).joined(separator: ".")
+            source = "input." + tableRef
+            externalAttachPath = url.path
+            externalAttachTable = tableRef
             rowID = "rowid"; hasRowID = true; isDatabase = true
         case .sqlite:
             tables = try sqliteTables(url)
@@ -137,23 +172,26 @@ public actor Engine {
             }
             // file_row_number restarts in every file, so a folder has no stable row ID until it is indexed.
             source = "source"; rowID = "rowid"; hasRowID = false
+            externalQuerySQL = "SELECT * FROM \(reader)"
             try connection.execute("CREATE VIEW source AS SELECT * FROM \(reader)")
         case .geoJSON:
             tables = []
             source = "source"; rowID = "rowid"; hasRowID = false
-            try connection.execute("CREATE VIEW source AS \(try geoJSONQuery(url, compression: kind.compression))")
+            let geoSQL = try geoJSONQuery(url, compression: kind.compression)
+            try connection.execute("CREATE VIEW source AS \(geoSQL)")
         case .parquet, .delimited, .jsonLines, .json:
             tables = []
             source = "source"
             let parquet = kind.format == .parquet
             isParquet = parquet
             func reader(_ path: String, compression: FileCompression, preview: Bool) -> String {
+                let objectLimit = Self.jsonObjectLimit(forFileAt: path, compression: compression)
                 let path = Planner.literal(path)
                 switch kind.format {
                 case .parquet: return "read_parquet(\(path), file_row_number=true)"
-                case .jsonLines: return "read_json(\(path), format='newline_delimited', sample_size=\(preview ? 2048 : -1), maximum_object_size=\(Self.maxJSONObject), compression='\(compression.duckDB)')"
+                case .jsonLines: return "read_json(\(path), format='newline_delimited', sample_size=\(preview ? 2048 : -1), maximum_object_size=\(objectLimit), compression='\(compression.duckDB)')"
                 // 'auto' reads a top-level array of objects, one object per line, or a single object.
-                case .json: return "read_json(\(path), format='auto', sample_size=\(preview ? 2048 : -1), maximum_object_size=\(Self.maxJSONObject), compression='\(compression.duckDB)')"
+                case .json: return "read_json(\(path), format='auto', sample_size=\(preview ? 2048 : -1), maximum_object_size=\(objectLimit), compression='\(compression.duckDB)')"
                 case .delimited(let delimiter): return "read_csv(\(path), header=true, sample_size=2048, compression='\(compression.duckDB)'\(delimiter.map { ", delim=\(Planner.literal($0))" } ?? ""))"
                 default: fatalError("not a single-file reader")
                 }
@@ -182,9 +220,33 @@ public actor Engine {
                     return SourceInfo(columns: schema, tables: tables, format: format, needsImport: false)
                 } catch { source = "source"; rowID = "file_row_number"; hasRowID = false }
             }
-            try connection.execute("CREATE VIEW source AS SELECT * FROM \(reader(url.path, compression: kind.compression, preview: previewLimit != nil))")
+            let readerExpr = reader(url.path, compression: kind.compression, preview: previewLimit != nil)
+            if kind.format == .parquet {
+                externalQuerySQL = "SELECT * FROM read_parquet(\(Planner.literal(url.path)))"
+            } else {
+                externalQuerySQL = "SELECT * FROM \(readerExpr)"
+            }
+            try connection.execute("CREATE VIEW source AS SELECT * FROM \(readerExpr)")
         }
-        schema = try describe(source).filter { !(isParquet && $0.name == "file_row_number") }
+        baseSource = source
+        baseRowID = rowID
+        baseSchema = try describe(source).filter { !(isParquet && $0.name == "file_row_number") }
+        schema = baseSchema
+        if previewLimit == nil, lineIndex == nil, kind.compression == .none {
+            switch kind.format {
+            case .delimited(let delimiter):
+                let columnsSQL = "{" + baseSchema.map { "\(Planner.literal($0.name)): \(Planner.literal($0.type))" }.joined(separator: ", ") + "}"
+                if let offset = Self.lastNewlineOffset(in: url) {
+                    tailInfo = (url: url, format: kind.format, delimiter: delimiter, columnsSQL: columnsSQL, offset: offset)
+                }
+            case .jsonLines:
+                let columnsSQL = "{" + baseSchema.map { "\(Planner.literal($0.name)): \(Planner.literal($0.type))" }.joined(separator: ", ") + "}"
+                if let offset = Self.lastNewlineOffset(in: url) {
+                    tailInfo = (url: url, format: kind.format, delimiter: nil, columnsSQL: columnsSQL, offset: offset)
+                }
+            default: break
+            }
+        }
         try connection.execute("CREATE TEMP VIEW scan_data AS SELECT * FROM \(source)")
         activeState = ViewState(); activeState.columns = schema
         return SourceInfo(columns: schema, tables: tables, format: format, needsImport: !hasRowID)
@@ -218,9 +280,11 @@ public actor Engine {
         let columns = "{" + inferred.map { "\(Planner.literal($0.name)): \(Planner.literal($0.type))" }.joined(separator: ", ") + "}"
         let reader = "format='newline_delimited', columns=\(columns), maximum_object_size=\(maxObject)"
         try connection.execute("CREATE VIEW source AS SELECT * FROM read_json(\(Planner.literal(url.path)), \(reader))")
-        source = "source"; rowID = Self.indexRowID; hasRowID = true
+        source = "source"; baseSource = "source"; rowID = Self.indexRowID; baseRowID = Self.indexRowID; hasRowID = true
         lineIndex = index; indexedReader = (columns, maxObject)
-        schema = try describe(source)
+        externalQuerySQL = "SELECT * FROM read_json(\(Planner.literal(url.path)), \(reader))"
+        baseSchema = inferred
+        schema = inferred
         try connection.execute("CREATE TEMP VIEW scan_data AS SELECT * FROM source")
         activeState = ViewState(); activeState.columns = schema
         return SourceInfo(columns: schema, tables: tables, format: format, needsImport: false)
@@ -234,7 +298,7 @@ public actor Engine {
     }
     /// A page of an indexed JSON Lines file: its lines are copied to a small file and parsed there.
     private func indexedPage(_ index: LineIndex, offset: Int, limit: Int, columns: [Column], selected: [Column], projection: String,
-                             only: Set<String>?, aligned: ([[String?]]) -> RowPage) throws -> RowPage {
+                             only: Set<String>?, aligned: ([PackedColumn]) -> RowPage) throws -> RowPage {
         let lower = max(0, offset), upper = lower + max(0, limit)
         var rows: [Int]
         if ordered {
@@ -244,17 +308,31 @@ public actor Engine {
         guard !rows.isEmpty, let reader = indexedReader else { return RowPage(offset: offset, columns: columns.map { _ in [] }) }
         let pageFile = connection.directory.appendingPathComponent("page.jsonl")
         try index.read(rows: rows).write(to: pageFile)
-        let fetched = try connection.query(SQL("SELECT \(projection) FROM read_json(\(Planner.literal(pageFile.path)), format='newline_delimited', columns=\(reader.columns), maximum_object_size=\(reader.maxObjectSize)) s"))
+        let pageRelation: String
+        if activeComputed.isEmpty {
+            pageRelation = "read_json(\(Planner.literal(pageFile.path)), format='newline_delimited', columns=\(reader.columns), maximum_object_size=\(reader.maxObjectSize))"
+        } else {
+            let computedExpr = activeComputed.map { "(\($0.expression)) AS \(Planner.identifier($0.name))" }.joined(separator: ", ")
+            pageRelation = "(SELECT *, \(computedExpr) FROM read_json(\(Planner.literal(pageFile.path)), format='newline_delimited', columns=\(reader.columns), maximum_object_size=\(reader.maxObjectSize)))"
+        }
+        let fetched = try connection.query(SQL("SELECT \(projection) FROM \(pageRelation) s"))
         return aligned(fetched.columns)
     }
     /// The largest single JSON value read_json accepts (100 MB), unless a GeoJSON file needs more.
     static let maxJSONObject = 104_857_600
+    /// The largest JSON value worth allowing in one file. No value is longer than its file, and the reader
+    /// sets aside twice this much for every thread, so a small file must not ask for the 100 MB maximum.
+    static func jsonObjectLimit(forFileAt path: String, compression: FileCompression) -> Int {
+        guard let size = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.fileSizeKey]).fileSize else { return maxJSONObject }
+        return min(maxJSONObject, max(1 << 20, compression == .none ? size + 1 : size * 20))
+    }
     /// One row per GeoJSON feature: its properties become columns and the geometry stays JSON.
     private func geoJSONQuery(_ url: URL, compression: FileCompression) throws -> String {
-        // A FeatureCollection is one JSON object, so the reader must accept the whole document.
+        // A FeatureCollection is one JSON object, so the reader must accept the whole document. DuckDB 2.0 would read
+        // a .geojson file as features with a GEOMETRY column by itself; this reads the plain document instead.
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        let limit = min(Int(UInt32.max), max(Self.maxJSONObject, compression == .none ? size + 1 : size * 20))
-        let document = "read_json(\(Planner.literal(url.path)), format='auto', records=true, sample_size=-1, maximum_object_size=\(limit), compression='\(compression.duckDB)')"
+        let limit = min(Int(UInt32.max), max(1 << 20, compression == .none ? size + 1 : size * 20))
+        let document = "read_json(\(Planner.literal(url.path)), format='auto', records=true, geojson=false, sample_size=-1, maximum_object_size=\(limit), compression='\(compression.duckDB)')"
         guard try describe(document).contains(where: { $0.name == "features" && $0.type.hasSuffix("[]") }) else {
             throw EngineError("This GeoJSON file is not a FeatureCollection.")
         }
@@ -285,10 +363,12 @@ public actor Engine {
         format = "parquet"; isParquet = true
         tables = []
         hasRowID = true; rowID = "file_row_number"
-        source = "source"
+        source = "source"; baseSource = "source"
+        externalQuerySQL = "SELECT * FROM read_parquet(\(Planner.literal(remote.dataURL.path)))"
         try createRemoteView(remote)
         remoteRevision = await remote.revision
-        schema = try describe(source).filter { $0.name != "file_row_number" }
+        baseSchema = try describe(source).filter { $0.name != "file_row_number" }
+        schema = baseSchema
         try connection.execute("CREATE TEMP VIEW scan_data AS SELECT * FROM \(source)")
         activeState = ViewState(); activeState.columns = schema
         return SourceInfo(columns: schema, tables: tables, format: format, needsImport: false, isRemote: true)
@@ -302,9 +382,18 @@ public actor Engine {
         let revision = await remote.revision
         guard revision != remoteRevision else { return }
         try connection.execute("DROP VIEW IF EXISTS scan_data")
+        try connection.execute("DROP VIEW IF EXISTS computed_source")
         try connection.execute("DROP VIEW IF EXISTS source")
         try createRemoteView(remote)
-        try connection.execute("CREATE TEMP VIEW scan_data AS SELECT * FROM source")
+        if activeComputed.isEmpty {
+            source = "source"
+            try connection.execute("CREATE TEMP VIEW scan_data AS SELECT * FROM source")
+        } else {
+            let computedExpr = activeComputed.map { "(\($0.expression)) AS \(Planner.identifier($0.name))" }.joined(separator: ", ")
+            try connection.execute("CREATE OR REPLACE TEMP VIEW computed_source AS SELECT *, \(computedExpr) FROM source")
+            source = "computed_source"
+            try connection.execute("CREATE TEMP VIEW scan_data AS SELECT * FROM computed_source")
+        }
         remoteRevision = revision
     }
     /// A short description of how much of a remote file has been cached, or nil for local files.
@@ -346,9 +435,177 @@ public actor Engine {
     }
     public func materialize() throws {
         guard !hasRowID else { return }
-        try connection.execute("CREATE OR REPLACE TABLE imported AS SELECT * FROM source",retryOnOOM:true)
-        source = "imported"; rowID = "rowid"; hasRowID = true
-        try connection.execute("CREATE OR REPLACE TEMP VIEW scan_data AS SELECT * FROM imported")
+        try connection.execute("CREATE OR REPLACE TABLE imported AS SELECT * FROM \(baseSource)", retryOnOOM: true)
+        baseSource = "imported"; rowID = "rowid"; baseRowID = "rowid"; hasRowID = true
+        if activeComputed.isEmpty {
+            source = "imported"
+            try connection.execute("CREATE OR REPLACE TEMP VIEW scan_data AS SELECT * FROM imported")
+        } else {
+            let computedExpr = activeComputed.map { "(\($0.expression)) AS \(Planner.identifier($0.name))" }.joined(separator: ", ")
+            let rowIDProj = hasRowID && lineIndex == nil && !isParquet ? "rowid AS \(Self.computedRowID), " : ""
+            if !rowIDProj.isEmpty { rowID = Self.computedRowID }
+            try connection.execute("CREATE OR REPLACE TEMP VIEW computed_source AS SELECT \(rowIDProj)*, \(computedExpr) FROM imported")
+            source = "computed_source"
+            try connection.execute("CREATE OR REPLACE TEMP VIEW scan_data AS SELECT * FROM computed_source")
+        }
+    }
+    private static let computedRowID = "__scan_rowid"
+    /// Applies virtual/computed expression columns non-destructively on top of the base schema.
+    public func setComputed(_ computed: [ComputedColumn]) async throws -> [Column] {
+        let baseNames = Set(baseSchema.map(\.name)).union(["file_row_number", Self.computedRowID])
+        var seen = Set<String>()
+        for col in computed {
+            let trimmed = col.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { throw EngineError("Computed column name cannot be empty.") }
+            guard !baseNames.contains(trimmed) else { throw EngineError("Column “\(trimmed)” already exists in the file.") }
+            guard seen.insert(trimmed).inserted else { throw EngineError("Duplicate computed column name “\(trimmed)”.") }
+            try Planner.validateExpression(col.expression)
+        }
+        guard !computed.isEmpty else {
+            source = baseSource
+            rowID = baseRowID
+            activeComputed = []
+            schema = baseSchema
+            try connection.execute("DROP VIEW IF EXISTS computed_source")
+            try connection.execute("CREATE OR REPLACE TEMP VIEW scan_data AS SELECT * FROM \(baseSource)")
+            activeState.columns = schema
+            return schema
+        }
+        let computedExpr = computed.map { "(\($0.expression)) AS \(Planner.identifier($0.name.trimmingCharacters(in: .whitespacesAndNewlines)))" }.joined(separator: ", ")
+        let needsRowIDAlias = hasRowID && lineIndex == nil && !isParquet
+        let rowIDProj = needsRowIDAlias ? "\(Planner.identifier(baseRowID)) AS \(Self.computedRowID), " : ""
+        try connection.execute("CREATE OR REPLACE TEMP VIEW computed_source AS SELECT \(rowIDProj)*, \(computedExpr) FROM \(baseSource)")
+        let nextSchema = try describe("computed_source").filter { !(isParquet && $0.name == "file_row_number") && $0.name != Self.computedRowID }
+        source = "computed_source"
+        rowID = needsRowIDAlias ? Self.computedRowID : baseRowID
+        activeComputed = computed
+        schema = nextSchema
+        try connection.execute("CREATE OR REPLACE TEMP VIEW scan_data AS SELECT * FROM computed_source")
+        return schema
+    }
+    /// Describes this tab as a read-only view so another tab's Engine can JOIN against it.
+    public func externalTable(named name: String, ensureRemote: Bool = false) async throws -> ExternalTable? {
+        if let remote {
+            if ensureRemote { try await remote.ensureAll() }
+            var query = "SELECT * FROM read_parquet(\(Planner.literal(remote.dataURL.path)))"
+            if !activeComputed.isEmpty {
+                let computedExpr = activeComputed.map { "(\($0.expression)) AS \(Planner.identifier($0.name))" }.joined(separator: ", ")
+                query = "SELECT *, \(computedExpr) FROM (\(query))"
+            }
+            return ExternalTable(name: name, columns: schema, query: query)
+        }
+        if isDatabase, let attachPath = externalAttachPath, let attachTable = externalAttachTable {
+            let alias = "ext_" + name
+            var query = "SELECT * FROM \(Planner.identifier(alias)).\(attachTable)"
+            if !activeComputed.isEmpty {
+                let computedExpr = activeComputed.map { "(\($0.expression)) AS \(Planner.identifier($0.name))" }.joined(separator: ", ")
+                query = "SELECT *, \(computedExpr) FROM (\(query))"
+            }
+            return ExternalTable(name: name, columns: schema, query: query, attachPath: attachPath, attachAlias: alias)
+        }
+        guard var query = externalQuerySQL else { return nil }
+        if !activeComputed.isEmpty {
+            let computedExpr = activeComputed.map { "(\($0.expression)) AS \(Planner.identifier($0.name))" }.joined(separator: ", ")
+            query = "SELECT *, \(computedExpr) FROM (\(query))"
+        }
+        return ExternalTable(name: name, columns: schema, query: query)
+    }
+    /// Checks a tailed JSONL or delimited text file for newly appended rows.
+    public func tailRefresh() async throws -> TailUpdate {
+        if var index = lineIndex {
+            let result = try index.append()
+            switch result {
+            case .unchanged: return .unchanged
+            case .truncated: return .truncated
+            case .appended:
+                lineIndex = index
+                if ordered || !activeState.filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let count = try await apply(activeState, generation: generation)
+                    return .appended(totalRows: count)
+                }
+                return .appended(totalRows: index.count)
+            }
+        }
+        guard let info = tailInfo else { return .unchanged }
+        let handle = try FileHandle(forReadingFrom: info.url); defer { try? handle.close() }
+        let fd = handle.fileDescriptor
+        var status = stat()
+        guard fstat(fd, &status) == 0 else { return .unchanged }
+        let size = Int(status.st_size)
+        if size < info.offset { return .truncated }
+        if size == info.offset { return .unchanged }
+        let toRead = size - info.offset
+        var buffer = Data(count: toRead)
+        let readCount = buffer.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return 0 }
+            var total = 0
+            while total < toRead {
+                let n = pread(fd, base + total, toRead - total, off_t(info.offset + total))
+                if n <= 0 { break }
+                total += n
+            }
+            return total
+        }
+        guard readCount > 0 else { return .unchanged }
+        let slice = buffer.prefix(readCount)
+        guard let lastNewline = slice.lastIndex(of: 0x0A) else { return .unchanged }
+        let cut = slice.distance(from: slice.startIndex, to: lastNewline) + 1
+        let chunk = slice.prefix(cut)
+        let chunkFile = connection.directory.appendingPathComponent("tail-chunk.tmp")
+        defer { try? FileManager.default.removeItem(at: chunkFile) }
+        try chunk.write(to: chunkFile)
+        if baseSource != "imported" {
+            // Materializing after the file grew already captures the new rows, so advance offset to EOF.
+            try materialize()
+            tailInfo?.offset = size
+            if ordered || !activeState.filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let count = try await apply(activeState, generation: generation)
+                return .appended(totalRows: count)
+            }
+            let count = try connection.query(SQL("SELECT CAST(count(*) AS VARCHAR) FROM imported"))
+            return .appended(totalRows: Int(count.columns[0][0] ?? "0") ?? 0)
+        }
+        let pathLit = Planner.literal(chunkFile.path)
+        let readerSQL: String
+        switch info.format {
+        case .jsonLines:
+            let objectLimit = Self.jsonObjectLimit(forFileAt: chunkFile.path, compression: .none)
+            readerSQL = "read_json(\(pathLit), format='newline_delimited', columns=\(info.columnsSQL), maximum_object_size=\(objectLimit))"
+        case .delimited:
+            let delimOpt = info.delimiter.map { ", delim=\(Planner.literal($0))" } ?? ""
+            readerSQL = "read_csv(\(pathLit), header=false, columns=\(info.columnsSQL)\(delimOpt))"
+        default:
+            return .unchanged
+        }
+        try connection.execute("INSERT INTO imported SELECT * FROM \(readerSQL)")
+        tailInfo?.offset = info.offset + cut
+        if ordered || !activeState.filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let count = try await apply(activeState, generation: generation)
+            return .appended(totalRows: count)
+        }
+        let count = try connection.query(SQL("SELECT CAST(count(*) AS VARCHAR) FROM imported"))
+        return .appended(totalRows: Int(count.columns[0][0] ?? "0") ?? 0)
+    }
+    /// Byte offset just after the last newline in `url` (used to avoid reading partial trailing lines during tailing).
+    private static func lastNewlineOffset(in url: URL) -> Int? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var status = stat()
+        guard fstat(handle.fileDescriptor, &status) == 0 else { return nil }
+        let size = Int(status.st_size)
+        guard size > 0 else { return 0 }
+        let probeSize = min(size, 64 << 10)
+        var buffer = Data(count: probeSize)
+        let start = size - probeSize
+        let got = buffer.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return 0 }
+            return pread(handle.fileDescriptor, base, probeSize, off_t(start))
+        }
+        guard got > 0 else { return size }
+        if let idx = buffer.prefix(got).lastIndex(of: 0x0A) {
+            return start + buffer.distance(from: buffer.startIndex, to: idx) + 1
+        }
+        return size
     }
     private func whereClause(_ state: ViewState) throws -> String {
         try Planner.validateFilter(state.filter)
@@ -394,9 +651,9 @@ public actor Engine {
         let selected = columns.filter { only?.contains($0.name) ?? true }
         let projection = selected.map { Planner.display($0, alias: "s", full: full) }.joined(separator: ", ")
         guard !projection.isEmpty else { return RowPage(offset: offset, columns: columns.map { _ in [] }) }
-        func aligned(_ fetched: [[String?]]) -> RowPage {
+        func aligned(_ fetched: [PackedColumn]) -> RowPage {
             var next = fetched.makeIterator()
-            return RowPage(offset: offset, columns: columns.map { only?.contains($0.name) ?? true ? next.next() ?? [] : [] })
+            return RowPage(offset: offset, columns: columns.map { only?.contains($0.name) ?? true ? next.next() ?? PackedColumn() : PackedColumn() })
         }
         if let remote {
             let scansAll = ordered || !activeState.filter.isEmpty || !activeState.sorts.isEmpty
@@ -428,7 +685,7 @@ public actor Engine {
             let fetched = try connection.query(SQL("SELECT CAST(\(rid) AS VARCHAR), \(projection) FROM \(source) s WHERE \(rid) BETWEEN \(low) AND \(high) AND \(rid) IN (\(ids.map(String.init).joined(separator:",")))"))
             var positions: [Int64:Int] = [:]
             for index in 0..<fetched.count { if let value = fetched.columns[0][index].flatMap(Int64.init) { positions[value] = index } }
-            return aligned(fetched.columns.dropFirst().map { column in ids.map { id in positions[id].flatMap { column[$0] } } })
+            return aligned(fetched.columns.dropFirst().map { column in PackedColumn(ids.map { id in positions[id].flatMap { column[$0] } }) })
         } else if hasRowID && activeState.filter.isEmpty {
             sql = "SELECT \(projection) FROM \(source) s WHERE s.\(Planner.identifier(rowID)) >= \(max(0, offset)) AND s.\(Planner.identifier(rowID)) < \(max(0, offset) + max(0, limit))"
         } else { sql = "SELECT \(projection) FROM \(source) s\(try whereClause(activeState)) LIMIT \(max(0, limit)) OFFSET \(max(0, offset))" }
@@ -518,34 +775,120 @@ public actor Engine {
     /// Small histograms of numeric columns in the active view, for the header sparklines.
     /// Remote files are skipped: they would have to be downloaded in full.
     public func sparklines(columns: [String], bins: Int = 16, generation: Int) async throws -> [String: [Int]] {
-        guard remote == nil else { return [:] }
-        var result: [String: [Int]] = [:]
-        let filter = try whereClause(activeState)
-        if lineIndex != nil {
-            // Parsing JSON is the cost, so read every numeric column in one pass into a small table.
-            let numerics = columns.compactMap { name in activeState.columns.first { $0.name == name }.flatMap { column in Self.numericExpression(column).map { (name, $0) } } }
-            guard !numerics.isEmpty else { return [:] }
-            try connection.execute("CREATE OR REPLACE TEMP TABLE spark_values AS SELECT \(numerics.enumerated().map { "\($1.1) AS c\($0)" }.joined(separator: ", ")) FROM \(source)\(filter)")
-            defer { try? connection.execute("DROP TABLE IF EXISTS spark_values") }
-            for (index, (name, _)) in numerics.enumerated() {
-                try Task.checkCancellation()
-                guard generation == self.generation else { throw CancellationError() }
-                let value = "c\(index)"
-                let range = try connection.query(SQL("SELECT CAST(min(\(value)) AS VARCHAR), CAST(max(\(value)) AS VARCHAR) FROM spark_values")).columns
-                guard let low = range[0].first.flatMap({ $0 }).flatMap(Double.init), let high = range[1].first.flatMap({ $0 }).flatMap(Double.init) else { continue }
-                result[name] = try histogram(value, low: low, high: high, bins: bins, filter: "", from: "spark_values")
+        guard remote == nil, bins > 0 else { return [:] }
+        let selected = columns.compactMap { name in
+            activeState.columns.first(where: { $0.name == name }).flatMap { info in
+                Self.numericExpression(info).map { (name: name, info: info, expr: $0) }
             }
-            return result
         }
-        for name in columns {
-            try Task.checkCancellation()
-            guard generation == self.generation else { throw CancellationError() }
-            guard let info = activeState.columns.first(where: { $0.name == name }), let numeric = Self.numericExpression(info) else { continue }
-            let range = try connection.query(SQL("SELECT CAST(min(\(numeric)) AS VARCHAR), CAST(max(\(numeric)) AS VARCHAR) FROM \(source)\(filter)")).columns
-            guard let low = range[0].first.flatMap({ $0 }).flatMap(Double.init), let high = range[1].first.flatMap({ $0 }).flatMap(Double.init) else { continue }
-            result[name] = try histogram(numeric, low: low, high: high, bins: bins, filter: filter)
+        guard !selected.isEmpty else { return [:] }
+        let filter = try whereClause(activeState)
+        var tempSample: URL?
+        defer { if let tempSample { try? FileManager.default.removeItem(at: tempSample) } }
+        var createdTempTable = false
+        defer { if createdTempTable { try? connection.execute("DROP TABLE IF EXISTS spark_values") } }
+
+        let relation: String
+        let queryFilter: String
+        let useDirectExpressions: Bool
+        if let index = lineIndex, let reader = indexedReader, filter.isEmpty {
+            let sampleFile = connection.directory.appendingPathComponent("spark-sample.jsonl")
+            tempSample = sampleFile
+            _ = try index.writeSample(to: sampleFile, spread: 2048, head: 512, maxRowBytes: 4 << 20, maxBytes: 16 << 20)
+            relation = "read_json(\(Planner.literal(sampleFile.path)), format='newline_delimited', columns=\(reader.columns), maximum_object_size=\(reader.maxObjectSize))"
+            queryFilter = ""
+            useDirectExpressions = true
+        } else if lineIndex != nil {
+            // Parsing JSON is the cost, so read every numeric column in one pass into a small table.
+            try connection.execute("CREATE OR REPLACE TEMP TABLE spark_values AS SELECT \(selected.enumerated().map { "\($1.expr) AS c\($0)" }.joined(separator: ", ")) FROM \(source)\(filter)")
+            createdTempTable = true
+            relation = "spark_values"
+            queryFilter = ""
+            useDirectExpressions = false
+        } else {
+            relation = source
+            queryFilter = filter
+            useDirectExpressions = true
+        }
+
+        try Task.checkCancellation()
+        guard generation == self.generation else { throw CancellationError() }
+
+        // Pass 1: fetch min and max for all selected columns in one query.
+        let minMaxSelect = selected.enumerated().map { index, item -> String in
+            if useDirectExpressions {
+                let (minExpr, maxExpr) = Self.minMaxExpressions(item.info)
+                return "CAST(\(minExpr) AS VARCHAR), CAST(\(maxExpr) AS VARCHAR)"
+            }
+            let c = "c\(index)"
+            return "CAST(min(\(c)) AS VARCHAR), CAST(max(\(c)) AS VARCHAR)"
+        }.joined(separator: ", ")
+        let rangeColumns = try connection.query(SQL("SELECT \(minMaxSelect) FROM \(relation)\(queryFilter)")).columns
+
+        try Task.checkCancellation()
+        guard generation == self.generation else { throw CancellationError() }
+
+        struct BoundedColumn {
+            let name: String
+            let expr: String
+            let low: Double
+            let high: Double
+            let width: Double
+            let bucketCount: Int
+        }
+        var bounded: [BoundedColumn] = []
+        for (index, item) in selected.enumerated() {
+            guard rangeColumns.indices.contains(index * 2 + 1),
+                  let low = rangeColumns[index * 2].first.flatMap({ $0 }).flatMap(Double.init),
+                  let high = rangeColumns[index * 2 + 1].first.flatMap({ $0 }).flatMap(Double.init),
+                  low.isFinite, high.isFinite else { continue }
+            let width = high - low
+            let expr = useDirectExpressions ? item.expr : "c\(index)"
+            bounded.append(BoundedColumn(name: item.name, expr: expr, low: low, high: high, width: width, bucketCount: width > 0 ? bins : 1))
+        }
+        guard !bounded.isEmpty else { return [:] }
+
+        // Pass 2: compute all histograms in a single scan using a CTE and filtered counts.
+        let cteSelect = bounded.enumerated().map { index, item -> String in
+            if item.width > 0 {
+                return "CASE WHEN \(item.expr) IS NULL THEN NULL ELSE greatest(0, least(\(bins - 1), CAST(floor((\(item.expr) - \(item.low)) / \(item.width) * \(bins)) AS INTEGER))) END AS b\(index)"
+            }
+            return "CASE WHEN \(item.expr) IS NOT NULL THEN 0 END AS b\(index)"
+        }.joined(separator: ", ")
+        var countSelect: [String] = []
+        for (index, item) in bounded.enumerated() {
+            for bucket in 0..<item.bucketCount {
+                countSelect.append("count(*) FILTER (WHERE b\(index) = \(bucket))")
+            }
+        }
+        let histSQL = "WITH b AS (SELECT \(cteSelect) FROM \(relation)\(queryFilter)) SELECT \(countSelect.joined(separator: ", ")) FROM b"
+        let histColumns = try connection.query(SQL(histSQL)).columns
+
+        var result: [String: [Int]] = [:]
+        var cursor = 0
+        for item in bounded {
+            var counts: [Int] = []
+            counts.reserveCapacity(item.bucketCount)
+            for _ in 0..<item.bucketCount {
+                let value = histColumns.indices.contains(cursor) ? (histColumns[cursor].first.flatMap { $0 }.flatMap(Int.init) ?? 0) : 0
+                counts.append(value)
+                cursor += 1
+            }
+            result[item.name] = counts
         }
         return result
+    }
+    /// Min/max expressions that keep DuckDB Parquet row-group statistics pushdown for non-float columns.
+    private static func minMaxExpressions(_ column: Column) -> (String, String) {
+        let c = Planner.identifier(column.name), t = column.type.uppercased()
+        if column.kind == .number, !["FLOAT", "DOUBLE", "REAL"].contains(where: t.contains) {
+            return ("min(\(c))", "max(\(c))")
+        }
+        if column.kind == .temporal, t.contains("DATE") || t.contains("TIMESTAMP") {
+            return ("CAST(epoch(min(\(c))) AS DOUBLE)", "CAST(epoch(max(\(c))) AS DOUBLE)")
+        }
+        let expr = numericExpression(column) ?? c
+        return ("min(\(expr))", "max(\(expr))")
     }
     /// The finite numeric value of a column, with dates and timestamps as epoch seconds.
     private static func numericExpression(_ column: Column) -> String? {
@@ -580,11 +923,25 @@ public actor Engine {
         try Planner.validateFilter(filter)
         _ = try connection.query(SQL("SELECT CAST(1 AS VARCHAR) FROM \(source) WHERE (\(filter.isEmpty ? "true" : filter)) LIMIT 0"))
     }
-    public func ask(_ generatedSQL: String) async throws -> AskResult {
-        let sql = try AskQuery.validate(generatedSQL)
+    public func ask(_ generatedSQL: String, externalTables: [ExternalTable] = []) async throws -> AskResult {
+        let allowed = Set(["scan_data"] + externalTables.map(\.name))
+        let sql = try AskQuery.validate(generatedSQL, allowedRelations: allowed)
         if let remote {
             try await remote.ensureAll()
             try await refreshRemoteView()
+        }
+        var createdViews: [String] = []
+        defer {
+            for name in createdViews {
+                try? connection.execute("DROP VIEW IF EXISTS \(Planner.identifier(name))")
+            }
+        }
+        for table in externalTables {
+            if let attachPath = table.attachPath, let alias = table.attachAlias {
+                try connection.execute("ATTACH IF NOT EXISTS \(Planner.literal(attachPath)) AS \(Planner.identifier(alias)) (READ_ONLY)")
+            }
+            try connection.execute("CREATE OR REPLACE TEMP VIEW \(Planner.identifier(table.name)) AS \(table.query)")
+            createdViews.append(table.name)
         }
         // Validate the parsed statement too; token checks alone cannot establish
         // that an LLM-generated statement is read-only.

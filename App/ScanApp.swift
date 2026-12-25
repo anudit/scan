@@ -60,6 +60,24 @@ import ScanTheme
             alert.runModal()
         }
     }
+    /// Opens the clipboard text as an ephemeral read-only tab.
+    func openFromClipboard() {
+        guard let text = NSPasteboard.general.string(forType: .string), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let data = Data(text.utf8)
+        let ext = RawDataSniffer.fileExtension(for: data)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("scan-clipboard", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let formatter = DateFormatter(); formatter.dateFormat = "HHmmss"
+        let url = dir.appendingPathComponent("clipboard-\(formatter.string(from: Date()))-\(UUID().uuidString.prefix(4)).\(ext)")
+        guard (try? data.write(to: url)) != nil else { return }
+        var target = self
+        if target.document != nil { target = NativeWindows.shared.create(tabbedWith: target.window) }
+        let doc = DocumentModel(url: url, isEphemeral: true, displayTitle: "Clipboard")
+        target.document = doc
+        target.window?.title = doc.title
+        doc.open()
+        NativeWindows.shared.select(target)
+    }
     func newTab() { NativeWindows.shared.create(tabbedWith: window) }
     /// Shows or hides the sidebar in every tab of this window, so switching tabs keeps the layout.
     func setSidebar(_ open: Bool) { for tab in tabs where tab.sidebar != open { tab.sidebar = open }; sidebar = open }
@@ -300,6 +318,7 @@ struct ScanCommands: Commands {
         CommandGroup(replacing:.newItem) {
             Button("Open…") { (window ?? NativeWindows.shared.create()).choose() }.keyboardShortcut("o")
             Button("Open URL…") { (window ?? NativeWindows.shared.create()).chooseRemote() }.keyboardShortcut("o",modifiers:[.command,.shift])
+            Button("Open from Clipboard") { (window ?? NativeWindows.shared.create()).openFromClipboard() }.keyboardShortcut("v", modifiers: [.command, .shift])
             Button("New Tab") { if let window { window.newTab() } else { NativeWindows.shared.create() } }.keyboardShortcut("t")
             Button("New Window") { NativeWindows.shared.create() }.keyboardShortcut("n")
             Button("Close Tab") { if let window { NativeWindows.shared.closeTab(window) } else { NSApp.keyWindow?.performClose(nil) } }.keyboardShortcut("w")
@@ -313,6 +332,8 @@ struct ScanCommands: Commands {
             Button("Go to Row…") { NotificationCenter.default.post(name:.init("ScanGoToRow"),object:window?.active?.id) }.keyboardShortcut("l")
             Button("Focus Filter") { NotificationCenter.default.post(name:.init("ScanFocusFilter"),object:window?.active?.id) }.keyboardShortcut("f")
             Button("Toggle SQL Panel") { NotificationCenter.default.post(name:.init("ScanToggleSQL"),object:window?.active?.id) }.keyboardShortcut("j")
+            Button("Add Computed Column…") { NotificationCenter.default.post(name:.init("ScanAddComputed"),object:window?.active?.id) }.keyboardShortcut("k", modifiers: [.command, .shift])
+            Button("Toggle Live Tail") { window?.active?.toggleTail() }.keyboardShortcut("t", modifiers: [.command, .shift])
             Button("Sort Focused Column") { if let doc = window?.active { doc.sort(doc.selectedIndex,add:false) } }.keyboardShortcut("s",modifiers:[.command,.option])
             Button("Group by Focused Column") { if let doc = window?.active, doc.state.columns.indices.contains(doc.selectedIndex) { doc.group(doc.state.columns[doc.selectedIndex]) } }.keyboardShortcut("g",modifiers:[.command,.option])
             Button("Hide Focused Column") { if let doc = window?.active, doc.state.columns.indices.contains(doc.selectedIndex) { doc.hide(doc.state.columns[doc.selectedIndex]) } }.keyboardShortcut("h",modifiers:[.command,.option])

@@ -10,5 +10,5 @@ Results are summarized in the [top-level README](../README.md#benchmarks-scan-ve
 
 The [tailored DuckDB comparison](results/duckdb-tailored/README.md) tests smaller
 extension sets against the release library. Build the variants with
-`python3 scripts/build-tailored-duckdb.py /path/to/duckdb-1.5.6`, then run
+`python3 scripts/build-tailored-duckdb.py /path/to/duckdb-2.0.1`, then run
 `python3 bench/compare_duckdb_builds.py /path/to/million-row.parquet`.

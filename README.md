@@ -87,7 +87,7 @@ open dist/Scan.app
 dist/bin/scan /path/to/file.parquet
 ```
 
-On first use the build downloads DuckDB 1.5.6 archives and matching source, and checks their SHA-256 hashes. It builds a tailored library containing JSON, Parquet, Excel, core SQL functions and ICU, with autocomplete omitted. The Parquet extension is compiled from source with `scripts/patches/duckdb-parquet-page-seek.patch`, which lets deep row jumps seek past whole pages instead of decoding them. The Excel extension is fetched at the commit DuckDB 1.5.6 pins and compiled from source against a static build of minizip-ng 4.0.7 (checksum-verified) and the system's expat and zlib, which adds about 0.4 MiB. The app bundle includes the Quick Look preview extension, and `scripts/build.sh` registers it with Launch Services.
+On first use the build downloads DuckDB 2.0.1 archives and matching source, and checks their SHA-256 hashes. It builds a tailored library containing JSON, Parquet, Excel, core SQL functions and ICU, with autocomplete omitted. The Parquet extension is compiled from source with `scripts/patches/v2.0.1/duckdb-parquet-page-seek.patch`, which lets deep row jumps in list columns seek past whole pages instead of decoding them. Scan also sets `disable_parquet_prefetching`, because DuckDB 2.0 prefetches local Parquet by default and that added about 40 ms to every page. The Excel extension is fetched at the commit DuckDB 2.0.1 pins and compiled from source against a static build of minizip-ng 4.0.7 (checksum-verified) and the system's expat and zlib, which adds about 0.4 MiB. The app bundle includes the Quick Look preview extension, and `scripts/build.sh` registers it with Launch Services.
 
 Create downloadable release archives after building with `scripts/package-release.sh`. The v1.3.0 app occupies approximately 51 MiB on disk; the archives are compressed.
 
@@ -105,22 +105,32 @@ SCAN_REMOTE_URL='https://huggingface.co/…/file.parquet' swift test --disable-s
 
 ## Benchmarks: Scan versus Tad 0.14
 
-These are medians of three runs on the same M2 Max, 64 GB Mac running macOS 27.0. Memory is the total process-tree physical footprint reported by `top`. The [raw Scan runs](bench/results/scan-v0.1/) and [Tad runs](bench/results/) are saved as JSON.
+Scan 1.4.1 against Tad 0.14.0, medians of three runs on the same M2 Max, 64 GB Mac running macOS 27.0.1. The test files are a 527 MB Parquet file (`hackathon_people_github.parquet`), a 112 MB CSV (a Tranco domain ranking) and Tad's bundled `movie_metadata.csv`. Memory is the total process-tree physical footprint reported by `top`. "CPU quiescence" is the time until total CPU stays under 5% for 3 s. The raw runs are saved as JSON in [`bench/results/2026-11/`](bench/results/2026-11/).
 
-| Test | Tad | Scan |
-|---|---:|---:|
-| App bundle on disk | 677 MB | 49 MB |
-| 4 GB Parquet: first painted rows | ~2–3 s, estimated | 0.367 s |
-| 4 GB Parquet: CPU quiescence | 5.4 s | 2.2 s |
-| 4 GB Parquet: peak / idle memory | 699 / 562 MB | 99 / 95 MB |
-| 4 GB Parquet: idle CPU | 0.9% | 0.27% |
-| Small CSV: CPU quiescence | 4.3 s | 2.2 s |
-| Small CSV: peak / idle memory | 372 / 311 MB | 87 / 84 MB |
-| Scroll stress: mean / peak CPU | 67 / 107% | 12.8 / 53.9% |
-| Scroll stress: CPU time | 7.4 CPU-s | 1.66 CPU-s |
-| Scroll stress: peak / later idle memory | 875 / 589 MB | 151 / 139 MB |
-| Process count | 4 | 1 |
+| Test | Tad | DuckDB UI | Scan |
+|---|---:|---:|---:|
+| App bundle on disk | 704 MB | n/a | 53 MB |
+| 527 MB Parquet: first painted rows | not measurable | not measured | 0.52 s |
+| 527 MB Parquet: CPU quiescence | 20.5 s | 8.9 s | 4.4 s |
+| 527 MB Parquet: CPU time to load | 19.9 CPU-s | 1.63 CPU-s | 0.35 CPU-s |
+| 527 MB Parquet: peak / idle memory | 564 / 168 MB | 486 / 317 MB | 285 / 133 MB |
+| 112 MB CSV: CPU quiescence | 17.3 s | not measured | 4.4 s |
+| 112 MB CSV: peak / idle memory | 548 / 177 MB | not measured | 328 / 185 MB |
+| Small CSV: CPU quiescence | 18.4 s | not measured | 5.5 s |
+| Small CSV: peak / idle memory | 476 / 119 MB | not measured | 163 / 54 MB |
+| Idle CPU | 0.1–0.3% | 3.9–21% | 0.01–0.12% |
+| 1.7 GB JSONL: first painted rows / CPU quiescence | not supported | not measured | 2.9 s / 6.6 s |
+| Scroll stress, 527 MB Parquet: CPU time | 3.9 CPU-s | not measured | 10.4 CPU-s |
+| Scroll stress, 527 MB Parquet: peak memory | 598 MB | not measured | 479 MB |
+| Process count | 4 | 12 | 1 |
+
+Notes:
+
+- DuckDB UI is v1.5.6 (measured before the 2.0.1 upgrade) (`duckdb -ui`, the same DuckDB version Scan bundles). It is a web page, so I measured its server plus a fresh-profile Chrome app window with the Parquet file attached as a view ([`bench/duckdb_ui_launch.sh`](bench/duckdb_ui_launch.sh)). That is a lower bound: no query was run and no rows were painted. Its idle CPU varied from 3.9% to 21% across runs because the page keeps running.
+- Tad does not open JSONL, and it has no startup marker, so its first-rows time is not measured.
+- Tad ships as an x86_64 binary, so it runs under Rosetta on Apple silicon. Its roughly 17–21 s of startup CPU appears for every file, including the small CSV, so that cost is fixed and does not scale with file size.
+- The scroll stress test posts 60 Hz scroll-wheel events (40 lines per tick) for 10 s. Scan uses more CPU than Tad on this test; I haven't profiled why.
 
 ## License
 
-Scan is released under the [MIT License](LICENSE). It bundles [DuckDB](https://duckdb.org), which is also [MIT-licensed](https://github.com/duckdb/duckdb/blob/v1.5.6/LICENSE). The app includes a copy at `Contents/Resources/DuckDB-LICENSE`, along with the licenses of the DuckDB Excel extension (MIT) and minizip-ng (zlib) in the same folder.
+Scan is released under the [MIT License](LICENSE). It bundles [DuckDB](https://duckdb.org), which is also [MIT-licensed](https://github.com/duckdb/duckdb/blob/v2.0.1/LICENSE). The app includes a copy at `Contents/Resources/DuckDB-LICENSE`, along with the licenses of the DuckDB Excel extension (MIT) and minizip-ng (zlib) in the same folder.

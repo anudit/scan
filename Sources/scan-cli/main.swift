@@ -1,10 +1,47 @@
 import Foundation
+import Darwin
 let arguments = CommandLine.arguments.dropFirst()
 let files = arguments.filter { !$0.hasPrefix("-") }
 if arguments.first == "upgrade" || arguments.first == "update" { upgrade(checkOnly: arguments.contains("--check")) }
 if arguments.contains("--version") { print(installedVersion() ?? "unknown"); exit(0) }
-if files.isEmpty || arguments.contains("--help") {
+let readingStdin = (files.isEmpty || files == ["-"]) && !arguments.contains("--help") && isatty(STDIN_FILENO) == 0
+if readingStdin {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("scan-stdin", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    // Opportunistically clean up stdin temp files older than 24 hours.
+    let cutoff = Date().addingTimeInterval(-86400)
+    if let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+        for item in items {
+            if let modified = (try? item.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate, modified < cutoff {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
+    }
+    let temp = dir.appendingPathComponent("stdin-\(UUID().uuidString).tmp")
+    FileManager.default.createFile(atPath: temp.path, contents: nil)
+    guard let output = try? FileHandle(forWritingTo: temp) else { fail("could not create temporary file for stdin.") }
+    var head = Data()
+    var totalBytes = 0
+    while true {
+        let chunk = FileHandle.standardInput.availableData
+        if chunk.isEmpty { break }
+        if head.count < 65536 {
+            head.append(chunk.prefix(65536 - head.count))
+        }
+        try? output.write(contentsOf: chunk)
+        totalBytes += chunk.count
+    }
+    try? output.close()
+    guard totalBytes > 0 else { try? FileManager.default.removeItem(at: temp); fail("no data received on standard input.") }
+    let ext = sniffExtension(head)
+    let formatter = DateFormatter(); formatter.dateFormat = "HHmmss"
+    let destination = dir.appendingPathComponent("stdin-\(formatter.string(from: Date())).\(ext)")
+    try? FileManager.default.removeItem(at: destination)
+    do { try FileManager.default.moveItem(at: temp, to: destination) } catch { fail("could not write stdin data: \(error.localizedDescription)") }
+    launchScan(paths: [destination.path])
+} else if files.isEmpty || arguments.contains("--help") {
     print("Usage: scan <file|folder|https://…/file|s3://bucket/key|gs://…|r2://…> ...")
+    print("       curl … | scan")
     print("")
     print("Files: CSV, TSV, PSV, TXT, JSON, JSONL/NDJSON and GeoJSON (each optionally .gz or .zst),")
     print("Parquet (.parquet, .parq, .pq), Excel (.xlsx), SQLite and DuckDB databases.")
@@ -15,9 +52,6 @@ if files.isEmpty || arguments.contains("--help") {
     print("with HTTP range requests; other remote files are downloaded in full.")
     print("Set HF_TOKEN to open gated or private repositories.")
 } else {
-    let process = Process(); process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    let own = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
-    let bundled = own.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Scan.app")
     let paths = files.map { argument -> String in
         if let url = URL(string: argument), let scheme = url.scheme?.lowercased(),
            ["http", "https", "s3", "s3a", "gs", "gcs", "r2"].contains(scheme) {
@@ -25,8 +59,34 @@ if files.isEmpty || arguments.contains("--help") {
         }
         return URL(fileURLWithPath: argument).standardizedFileURL.path
     }
+    launchScan(paths: paths)
+}
+
+func launchScan(paths: [String]) -> Never {
+    let process = Process(); process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    let own = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+    let bundled = own.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Scan.app")
     process.arguments = ["-a", FileManager.default.fileExists(atPath: bundled.path) ? bundled.path : "Scan"] + paths
     do { try process.run(); process.waitUntilExit(); exit(process.terminationStatus) } catch { fputs("scan: \(error.localizedDescription)\n", stderr); exit(1) }
+}
+func sniffExtension(_ data: Data) -> String {
+    if data.starts(with: Data("PAR1".utf8)) { return "parquet" }
+    if data.starts(with: [0x1F, 0x8B]) { return "csv.gz" }
+    if data.starts(with: [0x28, 0xB5, 0x2F, 0xFD]) { return "csv.zst" }
+    let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.hasPrefix("{") {
+        let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        if lines.count >= 2 && lines.prefix(5).allSatisfy({ $0.hasPrefix("{") }) { return "jsonl" }
+        return "json"
+    }
+    if text.hasPrefix("[") { return "json" }
+    guard let first = text.split(whereSeparator: \.isNewline).first else { return "csv" }
+    let tabs = first.filter { $0 == "\t" }.count
+    let commas = first.filter { $0 == "," }.count
+    let pipes = first.filter { $0 == "|" }.count
+    if tabs > 0 && tabs >= commas { return "tsv" }
+    if pipes > 0 && commas == 0 && tabs == 0 { return "psv" }
+    return "csv"
 }
 
 func appBundle() -> URL? {

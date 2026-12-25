@@ -77,4 +77,27 @@ final class PlannerTests: XCTestCase {
         XCTAssertEqual(SQLTokenizer.tokens(in: "WHERE a = 'abc").last?.kind, .string)
         XCTAssertEqual(SQLTokenizer.tokens(in: "/* abc").last?.kind, .comment)
     }
+
+    func testTabNamingSanitizesAndDeduplicates() {
+        XCTAssertEqual(TabNaming.sqlName(for: URL(fileURLWithPath: "/tmp/My-Sales Data 2026.parquet")), "my_sales_data_2026")
+        XCTAssertEqual(TabNaming.sqlName(for: URL(fileURLWithPath: "/tmp/2026.csv.gz")), "t_2026")
+        XCTAssertEqual(TabNaming.sqlName(for: URL(fileURLWithPath: "/tmp/scan_data.csv")), "scan_data_2")
+        XCTAssertEqual(TabNaming.sqlName(for: URL(fileURLWithPath: "/tmp/users.csv"), used: ["users"]), "users_2")
+    }
+
+    func testAskAllowsOtherOpenTabsAndCTEs() throws {
+        let join = "SELECT a.id, b.name FROM scan_data a JOIN users b ON a.id = b.id"
+        XCTAssertEqual(try AskQuery.validate(join, allowedRelations: ["scan_data", "users"]), join)
+        XCTAssertThrowsError(try AskQuery.validate(join, allowedRelations: ["scan_data"]))
+        let cte = "WITH recent AS (SELECT * FROM scan_data WHERE id > 1) SELECT * FROM recent JOIN users USING (id)"
+        XCTAssertEqual(try AskQuery.validate(cte, allowedRelations: ["scan_data", "users"]), cte)
+    }
+
+    func testValidateExpression() {
+        XCTAssertNoThrow(try Planner.validateExpression("price * qty"))
+        XCTAssertNoThrow(try Planner.validateExpression("json_extract_string(meta, '$.model')"))
+        XCTAssertThrowsError(try Planner.validateExpression("   "))
+        XCTAssertThrowsError(try Planner.validateExpression("1; DROP TABLE source"))
+        XCTAssertThrowsError(try Planner.validateExpression("read_csv('/etc/passwd')"))
+    }
 }

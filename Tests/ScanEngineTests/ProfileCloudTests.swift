@@ -38,6 +38,30 @@ final class ProfileCloudTests: XCTestCase {
         XCTAssertEqual(lines, ["n": [3, 1, 1]])
     }
 
+    func testBatchedSparklinesMixedTypesAndIndexedJSONL() async throws {
+        let (engine, _) = try await open("i,f,c,empty\n1,1.0,5,\n2,NaN,5,\n3,Infinity,5,\n4,10.0,5,\n")
+        let lines = try await engine.sparklines(columns: ["i", "f", "c", "empty"], bins: 3, generation: 1)
+        XCTAssertEqual(lines["i"], [1, 1, 2])
+        XCTAssertEqual(lines["f"], [1, 0, 1])
+        XCTAssertEqual(lines["c"], [4])
+        XCTAssertNil(lines["empty"])
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let jsonl = dir.appendingPathComponent("data.jsonl")
+        let rows = (0..<12).map { "{\"x\":\($0),\"y\":\($0 * 2)}" }.joined(separator: "\n") + "\n"
+        try rows.write(to: jsonl, atomically: true, encoding: .utf8)
+        let jsonEngine = try Engine(memoryMB: 128, threads: 2)
+        await jsonEngine.setIndexedJSONLinesMinBytes(1)
+        let info = try await jsonEngine.open(jsonl)
+        var state = ViewState(); state.columns = info.columns
+        _ = try await jsonEngine.apply(state, generation: 1)
+        let jsonLines = try await jsonEngine.sparklines(columns: ["x", "y"], bins: 3, generation: 1)
+        XCTAssertEqual(jsonLines["x"], [4, 4, 4])
+        XCTAssertEqual(jsonLines["y"], [4, 4, 4])
+    }
+
     func testValueFiltersRoundTrip() async throws {
         var (engine, state) = try await open("n,s,d\n1.5,it's,2024-01-02\n2,b,2024-03-04\n,b,\n")
         func count(_ filter: String) async throws -> Int {

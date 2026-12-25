@@ -35,7 +35,7 @@ def mem_mb(s):
 def sample_stream():
     # -l 0: infinite samples, -s 1: 1 s interval. First sample's %CPU is invalid.
     p = subprocess.Popen(
-        ["top", "-l", "0", "-s", "1", "-stats", "pid,command,cpu,mem,power", "-n", "400"],
+        ["top", "-l", "0", "-s", "1", "-stats", "pid,command,cpu,mem,power"],
         stdout=subprocess.PIPE, text=True, bufsize=1,
     )
     rows = None
@@ -140,11 +140,12 @@ def run_once(a):
             "action_peak_cpu_pct": round(max(s["cpu"] for s in act), 1),
             "action_peak_mem_mb": round(max(s["mem"] for s in act), 1),
         }
+    idle_with_procs = [s for s in idle if s["procs"] > 0]
     return {
         "first_rows_s": marker["first_rows_s"],
         "ready_s": round(ready_at, 1),
         "peak_mem_mb": round(max(s["mem"] for s in samples), 1),
-        "idle_mem_mb": round(statistics.mean(s["mem"] for s in idle), 1) if idle else None,
+        "idle_mem_mb": round(statistics.mean(s["mem"] for s in idle_with_procs), 1) if idle_with_procs else None,
         "peak_cpu_pct": round(max(s["cpu"] for s in samples), 1),
         "load_cpu_s": round(sum(s["cpu"] for s in load) / 100, 2),
         "idle_cpu_pct": round(statistics.mean(s["cpu"] for s in idle), 2) if idle else None,
@@ -174,8 +175,14 @@ def main():
     a.kill_pattern = a.kill_pattern or a.cmd.split("|")[0]
     os.makedirs(a.out, exist_ok=True)
     results = []
-    for i in range(a.runs):
+    attempts = 0
+    while len(results) < a.runs and attempts < a.runs * 3:
+        attempts += 1
         r = run_once(a)
+        if r["peak_mem_mb"] < 20:  # attached to a launcher/wrong process, not the viewer
+            print(f"[{a.name}] discarding invalid run (peak mem {r['peak_mem_mb']} MB)", flush=True)
+            continue
+        i = len(results)
         results.append(r)
         print(f"[{a.name}] run {i+1}: " + json.dumps({k: v for k, v in r.items() if k != "samples"}), flush=True)
     keys = [k for k in results[0] if k != "samples"]

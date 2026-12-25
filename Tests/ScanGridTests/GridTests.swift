@@ -33,4 +33,29 @@ import ScanQuery
         XCTAssertEqual(sorts,1)
         window.contentView = nil
     }
+    func testPageCacheLRUEvictionAndQueries() {
+        let cache = PageCache()
+        func makePage(_ offset: Int, complete: Bool = true) -> RowPage {
+            let col = PackedColumn(["abcdefghij"])
+            return RowPage(offset: offset, columns: complete ? [col] : [col, PackedColumn()])
+        }
+        let p0 = makePage(0)
+        cache.limit = p0.byteCount * 2
+        cache.insert(p0, index: 0)
+        cache.insert(makePage(1), index: 1)
+        XCTAssertTrue(cache.contains(0))
+        XCTAssertTrue(cache.isComplete(0))
+        XCTAssertFalse(cache.contains(99))
+        XCTAssertFalse(cache.isComplete(99))
+        // Touch page 0 so page 1 becomes least recently used.
+        XCTAssertNotNil(cache.page(0))
+        cache.insert(makePage(2, complete: false), index: 2)
+        XCTAssertTrue(cache.contains(0))
+        XCTAssertFalse(cache.contains(1))
+        XCTAssertTrue(cache.contains(2))
+        XCTAssertFalse(cache.isComplete(2))
+        cache.removeAll()
+        XCTAssertEqual(cache.bytes, 0)
+        XCTAssertFalse(cache.contains(0))
+    }
 }

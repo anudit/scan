@@ -24,6 +24,32 @@ public enum FileFormat: Sendable, Equatable {
     static let duckDBExtensions: Set<String> = ["duckdb", "ddb"]
 }
 
+/// Sniffs a file extension from raw bytes (used for clipboard paste and piped stdin).
+public enum RawDataSniffer {
+    public static func fileExtension(for data: Data) -> String {
+        if data.starts(with: Data("PAR1".utf8)) { return "parquet" }
+        if data.starts(with: [0x1F, 0x8B]) { return "csv.gz" }
+        if data.starts(with: [0x28, 0xB5, 0x2F, 0xFD]) { return "csv.zst" }
+        let sample = data.prefix(64 << 10)
+        guard let text = String(data: sample, encoding: .utf8) ?? String(decoding: sample, as: UTF8.self) as String? else { return "csv" }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{") {
+            let nonEmptyLines = trimmed.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            if nonEmptyLines.count >= 2 && nonEmptyLines.prefix(5).allSatisfy({ $0.hasPrefix("{") }) { return "jsonl" }
+            return "json"
+        }
+        if trimmed.hasPrefix("[") { return "json" }
+        let lines = trimmed.split(whereSeparator: \.isNewline).prefix(2).map(String.init)
+        guard let first = lines.first else { return "csv" }
+        let tabs = first.filter { $0 == "\t" }.count
+        let commas = first.filter { $0 == "," }.count
+        let pipes = first.filter { $0 == "|" }.count
+        if tabs > 0 && tabs >= commas { return "tsv" }
+        if pipes > 0 && commas == 0 && tabs == 0 { return "psv" }
+        return "csv"
+    }
+}
+
 /// A detected file format, its compression and a short label for the status bar.
 public struct FileKind: Sendable, Equatable {
     public var format: FileFormat

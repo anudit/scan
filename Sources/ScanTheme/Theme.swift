@@ -62,9 +62,9 @@ public enum ScanTheme {
         return NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark.withAlphaComponent(0.30) : light.withAlphaComponent(0.20) }
     }
     /// The heatmap fill for a value's position in [0, 1] between the column minimum and maximum.
-    public static func heat(_ position: Double) -> NSColor {
-        heatSteps[Int((min(1, max(0, position.isFinite ? position : 0)) * 32).rounded())]
-    }
+    /// The index into `heatSteps` of a position from 0 to 1.
+    public static func heatStep(_ position: Double) -> Int { Int((min(1, max(0, position.isFinite ? position : 0)) * 32).rounded()) }
+    public static func heat(_ position: Double) -> NSColor { heatSteps[heatStep(position)] }
     private static func ramp(_ t: Double, _ stops: [UInt32]) -> NSColor {
         let scaled = t * Double(stops.count - 1), index = min(stops.count - 2, Int(scaled)), f = scaled - Double(index)
         func channel(_ hex: UInt32, _ shift: UInt32) -> Double { Double((hex >> shift) & 255) / 255 }

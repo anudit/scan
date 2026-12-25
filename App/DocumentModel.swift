@@ -9,10 +9,18 @@ import ScanTheme
 @MainActor @Observable final class DocumentModel: Identifiable {
     let id = UUID()
     let url: URL
-    var title: String { url.lastPathComponent }
+    let isEphemeral: Bool
+    var displayTitle: String?
+    var title: String { displayTitle ?? url.lastPathComponent }
     /// A file served over HTTPS and previewed through the download cache.
     var isRemote: Bool { RemoteFile.isRemote(url) }
     var schema: [Column] = []
+    var computedColumns: [ComputedColumn] = []
+    func isComputed(_ name: String) -> Bool { computedColumns.contains { $0.name == name } }
+    var canTail = false
+    var tailing = false
+    @ObservationIgnored private var tailTask: Task<Void, Never>?
+    @ObservationIgnored private var tailTimer: Task<Void, Never>?
     var tables: [String] = []
     var selectedTable = ""
     var state = ViewState()
@@ -58,6 +66,7 @@ import ScanTheme
     /// Header sparklines of numeric columns in the current view.
     var sparklines: [String: [Int]] = [:]
     @ObservationIgnored private var sparkTask: Task<Void,Never>?
+    @ObservationIgnored private var trimTask: Task<Void,Never>?
     /// Column widths from the saved view, and every width the user set since.
     @ObservationIgnored var widths: [String: Double] = [:]
     /// Whether this file has a saved view that differs from the default.
@@ -97,6 +106,13 @@ import ScanTheme
     }
     private func fileChanged() {
         refreshTask?.cancel()
+        if tailing {
+            refreshTask = Task {
+                try? await Task.sleep(for: .milliseconds(100)); guard !Task.isCancelled else { return }
+                self.tailPoll()
+            }
+            return
+        }
         // Debounce: writers emit many events, and an atomic save briefly removes the file.
         refreshTask = Task {
             try? await Task.sleep(for:.milliseconds(700)); guard !Task.isCancelled else { return }
@@ -104,9 +120,69 @@ import ScanTheme
             self.open(table: self.tables.isEmpty ? nil : self.selectedTable)
         }
     }
-    init(url: URL) { self.url = url; if url.isFileURL { scope = url.startAccessingSecurityScopedResource() } }
-    func close() { watcher?.cancel(); watcher = nil; cancel(); if scope { url.stopAccessingSecurityScopedResource(); scope = false }; engine = nil }
-    func cancel() { work?.cancel(); heatTask?.cancel(); profileTask?.cancel(); facetTask?.cancel(); sparkTask?.cancel(); profileLoading = false; facetLoading = false; validation?.cancel(); selectionTask?.cancel(); pending.values.forEach { $0.cancel() }; pending.removeAll(); queued.removeAll(); engine?.cancel(); busy = false }
+    init(url: URL, isEphemeral: Bool = false, displayTitle: String? = nil) {
+        self.url = url
+        self.isEphemeral = isEphemeral
+        self.displayTitle = displayTitle
+        if url.isFileURL { scope = url.startAccessingSecurityScopedResource() }
+    }
+    func close() {
+        watcher?.cancel(); watcher = nil
+        tailTimer?.cancel(); tailTimer = nil
+        tailTask?.cancel(); tailTask = nil
+        cancel()
+        if scope { url.stopAccessingSecurityScopedResource(); scope = false }
+        engine = nil
+    }
+    func cancel() { work?.cancel(); heatTask?.cancel(); profileTask?.cancel(); facetTask?.cancel(); sparkTask?.cancel(); tailTask?.cancel(); profileLoading = false; facetLoading = false; validation?.cancel(); selectionTask?.cancel(); pending.values.forEach { $0.cancel() }; pending.removeAll(); queued.removeAll(); engine?.cancel(); busy = false }
+    func toggleTail() {
+        guard canTail else { return }
+        tailing.toggle()
+        if tailing {
+            grid?.scrollToBottom()
+            tailTimer?.cancel()
+            tailTimer = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled, let self, self.tailing else { break }
+                    self.tailPoll()
+                }
+            }
+        } else {
+            tailTimer?.cancel(); tailTimer = nil
+            tailTask?.cancel(); tailTask = nil
+        }
+    }
+    private func tailPoll() {
+        guard tailing, !busy, let engine else { return }
+        tailTask?.cancel()
+        let token = generation
+        tailTask = Task {
+            do {
+                let update = try await engine.tailRefresh()
+                guard !Task.isCancelled, token == generation else { return }
+                switch update {
+                case .unchanged: break
+                case .appended(let totalRows):
+                    let oldLastPage = max(0, rowCount - 1) / 256
+                    cache.remove(oldLastPage)
+                    rowCount = totalRows
+                    grid?.refresh()
+                    if tailing {
+                        DispatchQueue.main.async { [weak self] in self?.grid?.scrollToBottom() }
+                    }
+                case .truncated:
+                    let keepTail = tailing
+                    open(table: tables.isEmpty ? nil : selectedTable)
+                    tailing = keepTail
+                }
+            } catch {
+                if !Task.isCancelled && !(error is CancellationError) {
+                    status = "Tail paused: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
     func open(table: String? = nil) {
         cancel(); viewReady = false; busy = true; error = nil; status = "Opening…"; cache.removeAll(); generation += 1
         let token = generation
@@ -122,12 +198,24 @@ import ScanTheme
                 let info = try await engine.open(url, table: table)
                 guard token == generation, !Task.isCancelled else { return }
                 schema = info.columns; tables = info.tables; selectedTable = table ?? info.tables.first ?? ""
-                state = ViewState(); state.columns = schema; filterDraft = ""
-                // The file's saved view: its filter, sorts, columns, widths and heatmaps.
-                let saved = ViewStore.load(url, table: selectedTable)
+                canTail = await engine.supportsTail
+                // The file's saved view: its filter, sorts, columns, widths, heatmaps and computed columns.
+                let saved = isEphemeral ? nil : ViewStore.load(url, table: selectedTable)
                 hasSavedView = saved != nil
+                computedColumns = []
+                if let savedComputed = saved?.computed, !savedComputed.isEmpty {
+                    do {
+                        schema = try await engine.setComputed(savedComputed)
+                        computedColumns = savedComputed
+                    } catch {
+                        // Ignore invalid saved computed columns so the file still opens cleanly.
+                        schema = (try? await engine.setComputed([])) ?? info.columns
+                        computedColumns = []
+                    }
+                }
+                state = ViewState(); state.columns = schema; state.computed = computedColumns; filterDraft = ""
                 let restored = saved?.state(schema: schema) ?? state
-                let custom = restored.filter != "" || !restored.sorts.isEmpty || restored.columns != schema
+                let custom = restored.filter != "" || !restored.sorts.isEmpty || restored.columns != schema || !computedColumns.isEmpty
                 widths = saved?.widths ?? [:]
                 heatColumns = Set(saved?.heat ?? Array(heatColumns)).filter { name in schema.contains { $0.name == name && $0.kind == .number } }
                 heatRanges = [:]; sparklines = [:]; profile = nil; facetColumn = nil; facetValues = []
@@ -166,7 +254,7 @@ import ScanTheme
                 } else {
                     // A remote CSV or JSON file is downloaded whole, so it has no cache progress to show.
                     status = budgetStatus(info.isRemote ? "Remote" : "",memoryMB:memoryMB)
-                    if !info.isRemote { NSDocumentController.shared.noteNewRecentDocumentURL(url) }
+                    if !info.isRemote && !isEphemeral { NSDocumentController.shared.noteNewRecentDocumentURL(url) }
                 }
                 viewReady = true
                 refreshHeat(); refreshSummaries()
@@ -217,7 +305,7 @@ import ScanTheme
     }
     /// Requests made during one draw are coalesced, so a jump loads its visible pages in a single scan.
     func request(_ index: Int) {
-        guard state.groups.isEmpty, pending[index] == nil, cache.page(index)?.isComplete != true, !busy else { return }
+        guard state.groups.isEmpty, pending[index] == nil, !cache.isComplete(index), !busy else { return }
         queued.insert(index)
         guard !flushScheduled else { return }
         flushScheduled = true
@@ -225,23 +313,55 @@ import ScanTheme
     }
     private func flushRequests() {
         flushScheduled = false
+        guard !queued.isEmpty else { return }
+        let keepLow = (queued.min() ?? 0) - 8
+        let keepHigh = (queued.max() ?? 0) + 8
+        var taskPages: [Task<Void, Never>: [Int]] = [:]
+        for (page, task) in pending {
+            taskPages[task, default: []].append(page)
+        }
+        for (task, pages) in taskPages where pages.allSatisfy({ $0 < keepLow || $0 > keepHigh }) {
+            task.cancel()
+            for page in pages { pending[page] = nil }
+        }
         var runs: [ClosedRange<Int>] = []
         for index in queued.sorted() where pending[index] == nil {
             if let last = runs.last, last.upperBound + 1 == index { runs[runs.count - 1] = last.lowerBound...index } else { runs.append(index...index) }
         }
         queued.removeAll()
-        runs.forEach(load)
+        // Decoding a Parquet row group up to the first row costs the same for 256 rows as for 2,048,
+        // so fetch whole blocks and let the neighbouring pages arrive with the one that was asked for.
+        let blockPages = 8, lastPage = rowCount > 0 ? (rowCount - 1) / 256 : Int.max
+        var widened: [ClosedRange<Int>] = []
+        for run in runs {
+            // Rows near the top are cheap to reach, so opening a file still fetches only what is on screen.
+            guard run.lowerBound >= blockPages else {
+                if let last = widened.last, last.upperBound + 1 >= run.lowerBound { widened[widened.count - 1] = last.lowerBound...max(last.upperBound, run.upperBound) }
+                else { widened.append(run) }
+                continue
+            }
+            var low = run.lowerBound / blockPages * blockPages, high = min(lastPage, (run.upperBound / blockPages + 1) * blockPages - 1)
+            while low < run.lowerBound, pending[low] != nil || cache.isComplete(low) { low += 1 }
+            while high > run.upperBound, pending[high] != nil || cache.isComplete(high) { high -= 1 }
+            guard low <= high else { continue }
+            if let last = widened.last, last.upperBound + 1 >= low { widened[widened.count - 1] = last.lowerBound...max(last.upperBound, high) }
+            else { widened.append(low...high) }
+        }
+        for run in widened {
+            let partial = run.allSatisfy { cache.contains($0) }
+            load(run, splitHeavy: run.lowerBound < blockPages || partial)
+        }
     }
-    private func load(_ run: ClosedRange<Int>) {
+    private func load(_ run: ClosedRange<Int>, splitHeavy: Bool) {
         let token = generation, names = Set(state.columns.map(\.name))
         let heavy = Set(state.columns.filter(\.isHeavy).map(\.name)), light = names.subtracting(heavy)
         // Pages that already hold the light columns only need the heavy ones.
-        let partial = run.allSatisfy { cache.page($0) != nil }
+        let partial = run.allSatisfy { cache.contains($0) }
         let task = Task {
             do {
                 guard let engine else { return }
                 let offset = run.lowerBound * 256, limit = run.count * 256
-                if heavy.isEmpty || light.isEmpty {
+                if !splitHeavy || heavy.isEmpty || light.isEmpty {
                     let page = try await engine.page(offset:offset,limit:limit,generation:token)
                     guard !Task.isCancelled, token == generation else { return }
                     store(page, run: run)
@@ -269,12 +389,22 @@ import ScanTheme
     private func store(_ result: RowPage, run: ClosedRange<Int>) {
         for index in run {
             let start = (index - run.lowerBound) * 256
-            let columns = result.columns.map { column in column.isEmpty ? [] : Array(column[min(start, column.count)..<min(start + 256, column.count)]) }
+            let columns = result.columns.map { column in column.isEmpty ? PackedColumn() : column.slice(min(start, column.count)..<min(start + 256, column.count)) }
             let page = RowPage(offset: index * 256, columns: columns)
             cache.insert(cache.page(index).map { $0.merging(page) } ?? page, index: index)
         }
         if run.contains(0) { detectSemantics() }
         grid?.refresh()
+        scheduleTrim()
+    }
+    /// Once page loads stop for a moment, free what scrolling left behind.
+    private func scheduleTrim() {
+        trimTask?.cancel()
+        trimTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            self?.grid?.trimCaches()
+        }
     }
     /// Looks at the first page of rows once per column and records what each column holds.
     /// Grouped views show aggregates, so they are left alone.
@@ -283,7 +413,7 @@ import ScanTheme
         var found = semantics
         for (index, column) in state.columns.enumerated() where !semanticsChecked.contains(column.name) && page.isLoaded(index) {
             semanticsChecked.insert(column.name)
-            if let semantic = ColumnSemantic.detect(column, sample: page.columns[index]) { found[column.name] = semantic }
+            if let semantic = ColumnSemantic.detect(column, sample: Array(page.columns[index])) { found[column.name] = semantic }
         }
         if found != semantics { semantics = found }
     }
@@ -321,19 +451,76 @@ import ScanTheme
     }
     /// Remembers the current view for the next time this file is opened.
     func saveView() {
-        guard viewReady, state.groups.isEmpty else { return }
-        let view = SavedView(state: state, schema: schema, widths: widths, heat: heatColumns)
+        guard viewReady, state.groups.isEmpty, !isEphemeral else { return }
+        var snapshot = state
+        snapshot.computed = computedColumns
+        let view = SavedView(state: snapshot, schema: schema, widths: widths, heat: heatColumns)
         ViewStore.save(view, for: url, table: selectedTable)
         hasSavedView = !view.isEmpty
     }
     /// Forgets the saved view and shows the whole file with every column at its default width.
     func resetView() {
-        ViewStore.save(SavedView(), for: url, table: selectedTable)
+        if !isEphemeral { ViewStore.save(SavedView(), for: url, table: selectedTable) }
         hasSavedView = false
-        widths = [:]; heatColumns = []; heatRanges = [:]
+        widths = [:]; heatColumns = []; heatRanges = [:]; computedColumns = []
         grid?.resetWidths()
-        state = ViewState(); state.columns = schema; filterDraft = ""; filterError = nil
+        Task {
+            if let engine { schema = (try? await engine.setComputed([])) ?? schema }
+            state = ViewState(); state.columns = schema; filterDraft = ""; filterError = nil
+            reload()
+        }
+    }
+    func addComputed(name: String, expression: String) async throws {
+        guard let engine else { throw EngineError("Wait for the file to finish opening.") }
+        let next = computedColumns + [ComputedColumn(name: name.trimmingCharacters(in: .whitespacesAndNewlines), expression: expression.trimmingCharacters(in: .whitespacesAndNewlines))]
+        let updatedSchema = try await engine.setComputed(next)
+        let addedName = next.last!.name
+        computedColumns = next
+        schema = updatedSchema
+        if let col = updatedSchema.first(where: { $0.name == addedName }) {
+            state.columns.append(col)
+        }
+        state.computed = next
         reload()
+    }
+    func editComputed(oldName: String, name: String, expression: String) async throws {
+        guard let engine else { throw EngineError("Wait for the file to finish opening.") }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedExpr = expression.trimmingCharacters(in: .whitespacesAndNewlines)
+        var next = computedColumns
+        guard let idx = next.firstIndex(where: { $0.name == oldName }) else { return }
+        next[idx] = ComputedColumn(name: trimmedName, expression: trimmedExpr)
+        let updatedSchema = try await engine.setComputed(next)
+        computedColumns = next
+        schema = updatedSchema
+        if let col = updatedSchema.first(where: { $0.name == trimmedName }) {
+            if let visIdx = state.columns.firstIndex(where: { $0.name == oldName }) {
+                state.columns[visIdx] = col
+            } else {
+                state.columns.append(col)
+            }
+        }
+        state.computed = next
+        reload()
+    }
+    func removeComputed(_ name: String) {
+        guard let engine else { return }
+        let next = computedColumns.filter { $0.name != name }
+        Task {
+            do {
+                let updatedSchema = try await engine.setComputed(next)
+                computedColumns = next
+                schema = updatedSchema
+                state.columns.removeAll { $0.name == name }
+                state.sorts.removeAll { $0.column == name }
+                heatColumns.remove(name)
+                heatRanges[name] = nil
+                state.computed = next
+                reload()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
     }
     /// Adds a filter on one cell's value to the current filter.
     func filter(row: Int, column index: Int, _ kind: ValueFilter) {
